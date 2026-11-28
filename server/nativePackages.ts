@@ -2028,7 +2028,7 @@ dependencies {
     getLocalHoloUiHtml({
       platformMode: 'android',
       appVersion: APP_VERSION,
-      defaultCloudOrigin: process.env.APP_URL || 'https://ais-pre-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app',
+      defaultCloudOrigin: process.env.APP_URL || 'https://ais-dev-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app',
     })
   );
 
@@ -2141,6 +2141,7 @@ import javax.crypto.spec.PBEKeySpec
 
 object AegisConfig {
     const val DEFAULT_SERVER_ORIGIN = "${safeOrigin}"
+    const val DEV_FALLBACK_ORIGIN = "https://ais-dev-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app"
     const val DEFAULT_WS_URL = "${wsUrl}"
     const val PREFILLED_PAIRING_CODE = "${safeCode}"
     const val LAN_DISCOVERY_PORT = 38471
@@ -2440,6 +2441,8 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -2616,6 +2619,56 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun probeOriginReachable(origin: String): Boolean {
+        return try {
+            val conn = (URL(origin + "/").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            try {
+                val code = conn.responseCode
+                code in 200..399 || code == 401 || code == 403
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveReachableCloudOriginAsync(rawOrigin: String, onResolved: (String, Boolean) -> Unit) {
+        Thread {
+            val candidates = linkedSetOf<String>()
+            val norm = AegisConfig.normalizeOrigin(rawOrigin)
+            if (norm.isNotBlank()) {
+                candidates.add(norm)
+                if (norm.contains("ais-pre-")) {
+                    candidates.add(norm.replace("ais-pre-", "ais-dev-"))
+                }
+            }
+            val devFallback = AegisConfig.normalizeOrigin(AegisConfig.DEV_FALLBACK_ORIGIN)
+            if (devFallback.isNotBlank()) candidates.add(devFallback)
+
+            var chosen = norm.ifBlank { devFallback }
+            var ok = false
+            for (cand in candidates) {
+                if (probeOriginReachable(cand)) {
+                    chosen = cand
+                    ok = true
+                    break
+                }
+            }
+            if (ok && chosen.isNotBlank()) {
+                AegisConfig.setServerOrigin(this@MainActivity, chosen)
+            }
+            runOnUiThread {
+                onResolved(chosen, ok)
+            }
+        }.start()
     }
 
     private fun openUrlInCustomTab(url: String) {
@@ -2845,17 +2898,46 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun connectGoogleWorkspace(origin: String?) {
-            runOnUiThread {
-                val target = AegisConfig.normalizeOrigin(
-                    if (!origin.isNullOrBlank()) origin else AegisConfig.getServerOrigin(this@MainActivity)
-                )
-                if (target.isBlank()) {
+            val target = AegisConfig.normalizeOrigin(
+                if (!origin.isNullOrBlank()) origin else AegisConfig.getServerOrigin(this@MainActivity)
+            )
+            if (target.isBlank()) {
+                runOnUiThread {
                     Toast.makeText(this@MainActivity, "Informe uma URL de servidor Aegis valida.", Toast.LENGTH_SHORT).show()
-                } else {
-                    AegisConfig.setServerOrigin(this@MainActivity, target)
+                }
+                return
+            }
+            resolveReachableCloudOriginAsync(target) { resolvedOrigin, reachable ->
+                if (reachable) {
                     val returnTo = Uri.encode("aegis://oauth/callback")
-                    val oauthUrl = target + "/?aegis_local_google_connect=1&return_to=" + returnTo
+                    val oauthUrl = resolvedOrigin + "/?aegis_local_google_connect=1&return_to=" + returnTo
                     openUrlInCustomTab(oauthUrl)
+                } else {
+                    Thread {
+                        val pulled = AegisForegroundService.pullGoogleAuthFromLanSync(this@MainActivity)
+                        runOnUiThread {
+                            if (pulled.optBoolean("ok")) {
+                                val em = pulled.optString("email", "")
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Google sincronizado direto do seu PC via Wi-Fi" + (if (em.isNotBlank()) ": " + em else "!"),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                webView.post {
+                                    webView.evaluateJavascript(
+                                        "window.onAndroidGoogleConnected && window.onAndroidGoogleConnected(" + JSONObject.quote(em) + ");",
+                                        null
+                                    )
+                                }
+                            } else {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Servidor Aegis Web offline (404). Conecte o Google no PC e toque em Puxar Google do PC (Wi-Fi).",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }.start()
                 }
             }
         }
@@ -2959,15 +3041,24 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openRemoteHud(origin: String?) {
-            runOnUiThread {
-                val target = AegisConfig.normalizeOrigin(
-                    if (!origin.isNullOrBlank()) origin else AegisConfig.getServerOrigin(this@MainActivity)
-                )
-                if (target.isBlank()) {
+            val target = AegisConfig.normalizeOrigin(
+                if (!origin.isNullOrBlank()) origin else AegisConfig.getServerOrigin(this@MainActivity)
+            )
+            if (target.isBlank()) {
+                runOnUiThread {
                     Toast.makeText(this@MainActivity, "Informe uma URL de servidor valida.", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+            resolveReachableCloudOriginAsync(target) { resolvedOrigin, reachable ->
+                if (reachable) {
+                    openUrlInCustomTab(resolvedOrigin)
                 } else {
-                    AegisConfig.setServerOrigin(this@MainActivity, target)
-                    openUrlInCustomTab(target)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Aegis Web nao encontrado nessa URL (404). Verifique se o servidor esta ativo.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
@@ -3122,6 +3213,42 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", false)
                     put("error", e.message ?: "Falha ao sincronizar area de transferencia")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun pullGoogleFromMesh(): String {
+            return try {
+                val res = AegisForegroundService.pullGoogleAuthFromLanSync(this@MainActivity)
+                if (res.optBoolean("ok")) {
+                    val em = res.optString("email", "")
+                    runOnUiThread {
+                        webView.post {
+                            webView.evaluateJavascript(
+                                "window.onAndroidGoogleConnected && window.onAndroidGoogleConnected(" + JSONObject.quote(em) + ");",
+                                null
+                            )
+                        }
+                    }
+                }
+                res.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao puxar login Google do PC")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun connectLanPeerByIp(rawIp: String?): String {
+            return try {
+                AegisForegroundService.connectPeerByIpSync(this@MainActivity, rawIp ?: "").toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao conectar IP na rede local")
                 }.toString()
             }
         }
@@ -3298,25 +3425,39 @@ class AegisForegroundService : Service() {
             )
         }
 
+        private val lastUnicastReplyMs = ConcurrentHashMap<String, Long>()
+
         fun ensureLanPeerHandshake(ctx: Context, peerId: String, lanIp: String, meshPort: Int, forceRenew: Boolean = false): String {
             if (!AegisConfig.isAutoPairLanEnabled(ctx)) return ""
-            if (peerId.isBlank() || !isPrivateLanIp(lanIp)) return ""
-            if (!forceRenew) {
+            if (!isPrivateLanIp(lanIp)) return ""
+            val flightKey = peerId.ifBlank { lanIp }
+            if (!forceRenew && peerId.isNotBlank()) {
                 val existing = AegisConfig.getPeerKey(ctx, peerId)
                 if (existing.isNotBlank()) return existing
             }
-            if (handshakeInFlight.putIfAbsent(peerId, true) != null) {
-                return AegisConfig.getPeerKey(ctx, peerId)
+            if (handshakeInFlight.putIfAbsent(flightKey, true) != null) {
+                return if (peerId.isNotBlank()) AegisConfig.getPeerKey(ctx, peerId) else ""
             }
             return try {
                 val selfId = if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx)
-                val proposed = generateRandomHex(32)
+                val existingKey = if (peerId.isNotBlank()) AegisConfig.getPeerKey(ctx, peerId) else ""
+                val proposed = if (existingKey.length >= 32) existingKey else generateRandomHex(32)
+                val ips = getLocalIpv4Addresses()
                 val bodyStr = JSONObject().apply {
                     put("peerId", selfId)
+                    put("deviceId", selfId)
                     put("name", Build.MANUFACTURER + " " + Build.MODEL + " (Android)")
                     put("platform", "android")
+                    put("lanIp", ips.firstOrNull() ?: "")
+                    put("lanIps", JSONArray(ips))
                     put("meshPort", AegisConfig.LAN_MESH_PORT)
+                    put("offeredKey", proposed)
                     put("proposedSecret", proposed)
+                    put("capabilities", JSONArray(listOf(
+                        "ping", "telemetry", "list_files", "read_file", "list_apps",
+                        "open_app", "tap", "swipe", "keyevent", "notify", "clipboard_sync",
+                        "google_auth_sync", "google_auth_request"
+                    )))
                 }.toString()
                 val req = Request.Builder()
                     .url("http://" + lanIp + ":" + meshPort + "/mesh/handshake")
@@ -3326,11 +3467,21 @@ class AegisForegroundService : Service() {
                     if (!resp.isSuccessful) return ""
                     val txt = resp.body?.string() ?: "{}"
                     val parsed = JSONObject(txt)
-                    val shared = parsed.optString("sharedSecret", "")
+                    val shared = parsed.optString("sharedKey", "").ifBlank { parsed.optString("sharedSecret", "") }
                     if (parsed.optBoolean("ok") && shared.length >= 32) {
-                        AegisConfig.setPeerKey(ctx, peerId, shared)
-                        val respId = parsed.optString("peerId", "")
-                        if (respId.isNotBlank()) AegisConfig.setPeerKey(ctx, respId, shared)
+                        val respId = parsed.optString("deviceId", "").ifBlank { parsed.optString("peerId", "") }
+                        val resolvedId = respId.ifBlank { peerId.ifBlank { "lan_" + lanIp } }
+                        if (peerId.isNotBlank()) AegisConfig.setPeerKey(ctx, peerId, shared)
+                        AegisConfig.setPeerKey(ctx, resolvedId, shared)
+                        lanPeers[resolvedId] = AegisMeshPeer(
+                            id = resolvedId,
+                            name = parsed.optString("name", resolvedId),
+                            platform = parsed.optString("platform", "desktop"),
+                            lanIp = lanIp,
+                            meshPort = meshPort,
+                            status = "online",
+                            lastSeenMs = System.currentTimeMillis()
+                        )
                         shared
                     } else {
                         ""
@@ -3339,7 +3490,7 @@ class AegisForegroundService : Service() {
             } catch (_: Exception) {
                 ""
             } finally {
-                handshakeInFlight.remove(peerId)
+                handshakeInFlight.remove(flightKey)
             }
         }
 
@@ -3422,12 +3573,23 @@ class AegisForegroundService : Service() {
                     udpSocket = sock
                     lanDiscoveryActive = true
 
-                    // Periodic broadcast loop (rapido a cada 3s para descoberta instantanea PC <-> Android)
+                    // Periodic broadcast + TCP handshake keep-alive loop so PC ALWAYS sees Android even if UDP inbound is blocked
                     meshScope.launch {
+                        var tick = 0
                         while (isActive && lanDiscoveryActive) {
                             val now = System.currentTimeMillis()
-                            lanPeers.entries.removeIf { now - it.value.lastSeenMs > 35_000L }
+                            lanPeers.entries.removeIf { now - it.value.lastSeenMs > 75_000L }
                             sendUdpBroadcast(buildBeaconPacket(appCtx, "aegis-mesh-v1"))
+                            tick++
+                            if (tick % 4 == 0 && AegisConfig.isAutoPairLanEnabled(appCtx)) {
+                                for (p in lanPeers.values) {
+                                    if (isPrivateLanIp(p.lanIp)) {
+                                        meshScope.launch {
+                                            ensureLanPeerHandshake(appCtx, p.id, p.lanIp, p.meshPort, forceRenew = true)
+                                        }
+                                    }
+                                }
+                            }
                             delay(3000)
                         }
                     }
@@ -3448,6 +3610,7 @@ class AegisForegroundService : Service() {
                             val peerIp = packet.address?.hostAddress ?: obj.optString("lanIp")
                             if (peerIp.isBlank() || peerIp == "127.0.0.1") continue
                             val peerPort = obj.optInt("meshPort", AegisConfig.LAN_MESH_PORT)
+                            val wasKnown = lanPeers.containsKey(peerId)
                             lanPeers[peerId] = AegisMeshPeer(
                                 id = peerId,
                                 name = obj.optString("name", peerId),
@@ -3457,17 +3620,21 @@ class AegisForegroundService : Service() {
                                 status = "online",
                                 lastSeenMs = System.currentTimeMillis()
                             )
-                            if (proto == "aegis-mesh-probe") {
-                                val replyBytes = buildBeaconPacket(appCtx, "aegis-mesh-v1").toByteArray(Charsets.UTF_8)
-                                sock.send(DatagramPacket(replyBytes, replyBytes.size, packet.address, packet.port))
+                            val nowMs = System.currentTimeMillis()
+                            val lastRep = lastUnicastReplyMs[peerId] ?: 0L
+                            if (proto == "aegis-mesh-probe" || (nowMs - lastRep) > 4000L) {
+                                lastUnicastReplyMs[peerId] = nowMs
+                                try {
+                                    val replyBytes = buildBeaconPacket(appCtx, "aegis-mesh-v1").toByteArray(Charsets.UTF_8)
+                                    sock.send(DatagramPacket(replyBytes, replyBytes.size, packet.address, AegisConfig.LAN_DISCOVERY_PORT))
+                                } catch (_: Exception) {}
                             }
                             if (AegisConfig.isAutoPairLanEnabled(appCtx) &&
                                 isPrivateLanIp(peerIp) &&
-                                AegisConfig.getPeerKey(appCtx, peerId).isBlank() &&
-                                AegisConfig.getMeshKey(appCtx).isBlank()
+                                (!wasKnown || AegisConfig.getPeerKey(appCtx, peerId).isBlank())
                             ) {
                                 meshScope.launch {
-                                    ensureLanPeerHandshake(appCtx, peerId, peerIp, peerPort)
+                                    ensureLanPeerHandshake(appCtx, peerId, peerIp, peerPort, forceRenew = !wasKnown)
                                 }
                             }
                         } catch (_: Exception) {}
@@ -3589,8 +3756,8 @@ class AegisForegroundService : Service() {
                         return
                     }
                     val parsed = JSONObject(req.third.ifBlank { "{}" })
-                    val remotePeerId = parsed.optString("peerId", "").trim().take(128)
-                    val proposed = parsed.optString("proposedSecret", "").trim()
+                    val remotePeerId = parsed.optString("peerId", "").ifBlank { parsed.optString("deviceId", "") }.trim().take(128)
+                    val proposed = parsed.optString("offeredKey", "").ifBlank { parsed.optString("proposedSecret", "") }.trim()
                     if (remotePeerId.isBlank()) {
                         writeHttpJson(sock, 400, "Bad Request", JSONObject().apply {
                             put("ok", false)
@@ -3620,9 +3787,11 @@ class AegisForegroundService : Service() {
                     val selfId = if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx)
                     writeHttpJson(sock, 200, "OK", JSONObject().apply {
                         put("ok", true)
+                        put("deviceId", selfId)
                         put("peerId", selfId)
                         put("name", Build.MANUFACTURER + " " + Build.MODEL + " (Android)")
                         put("platform", "android")
+                        put("sharedKey", finalSecret)
                         put("sharedSecret", finalSecret)
                         put("autoPaired", true)
                     }.toString())
@@ -3834,6 +4003,31 @@ class AegisForegroundService : Service() {
                         )
                         output.put("notified", true)
                     }
+                    "google_auth_sync" -> {
+                        val tok = payload.optString("accessToken", "").trim()
+                        val em = payload.optString("email", "").trim()
+                        if (tok.isBlank()) {
+                            ok = false
+                            output.put("error", "accessToken obrigatorio.")
+                        } else {
+                            AegisConfig.setGoogleAccessToken(ctx, tok)
+                            if (em.isNotBlank()) AegisConfig.setGoogleEmail(ctx, em)
+                            output.put("synced", true)
+                            output.put("email", em.ifBlank { AegisConfig.getGoogleEmail(ctx) })
+                        }
+                    }
+                    "google_auth_request" -> {
+                        val tok = AegisConfig.getGoogleAccessToken(ctx)
+                        val em = AegisConfig.getGoogleEmail(ctx)
+                        if (tok.isBlank()) {
+                            ok = false
+                            output.put("error", "Google Workspace ainda nao conectado neste Android.")
+                        } else {
+                            output.put("connected", true)
+                            output.put("accessToken", tok)
+                            output.put("email", em)
+                        }
+                    }
                     else -> {
                         ok = false
                         output.put("error", "Comando nao suportado no Android: " + cmdType)
@@ -4041,6 +4235,57 @@ class AegisForegroundService : Service() {
                 } catch (_: Exception) {}
             }
             return delivered
+        }
+
+        fun pullGoogleAuthFromLanSync(ctx: Context): JSONObject {
+            for ((peer, _) in getMergedPeers()) {
+                if (peer.lanIp.isBlank() || !isPrivateLanIp(peer.lanIp)) continue
+                val res = sendLanP2pSync(ctx, peer.id, peer.lanIp, peer.meshPort, "google_auth_request", JSONObject())
+                if (res.optBoolean("ok")) {
+                    val out = res.optJSONObject("output") ?: JSONObject()
+                    val tok = out.optString("accessToken", "").trim()
+                    val em = out.optString("email", "").trim()
+                    if (tok.isNotBlank()) {
+                        AegisConfig.setGoogleAccessToken(ctx, tok)
+                        if (em.isNotBlank()) AegisConfig.setGoogleEmail(ctx, em)
+                        return JSONObject().apply {
+                            put("ok", true)
+                            put("email", em)
+                            put("fromPeer", peer.name)
+                        }
+                    }
+                }
+            }
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "Nenhum PC conectado ao Google foi encontrado no Wi-Fi. Conecte sua conta Google no PC primeiro.")
+            }
+        }
+
+        fun connectPeerByIpSync(ctx: Context, rawIp: String): JSONObject {
+            val clean = rawIp.trim().removePrefix("http://").removePrefix("https://").substringBefore("/")
+            val parts = clean.split(":")
+            val ip = parts[0].trim()
+            val port = parts.getOrNull(1)?.toIntOrNull() ?: AegisConfig.LAN_MESH_PORT
+            if (!isPrivateLanIp(ip)) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Informe um IP privado da mesma rede Wi-Fi (ex: 192.168.1.10).")
+                }
+            }
+            val shared = ensureLanPeerHandshake(ctx, "", ip, port, forceRenew = true)
+            return if (shared.isNotBlank()) {
+                JSONObject().apply {
+                    put("ok", true)
+                    put("lanIp", ip)
+                    put("meshPort", port)
+                }
+            } else {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Nao foi possivel alcancar o Aegis em " + ip + ":" + port)
+                }
+            }
         }
     }
 

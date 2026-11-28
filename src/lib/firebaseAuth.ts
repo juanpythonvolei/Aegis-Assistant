@@ -1,9 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -58,6 +60,27 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function googleSignInRedirect(): Promise<void> {
+  isSigningIn = true;
+  await signInWithRedirect(auth, provider);
+}
+
+export async function consumeGoogleRedirectResult(): Promise<{ user: User; accessToken: string } | null> {
+  try {
+    isSigningIn = true;
+    const result = await getRedirectResult(auth);
+    if (!result) return null;
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) return null;
+    cachedAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedAccessToken };
+  } catch {
+    return null;
   } finally {
     isSigningIn = false;
   }

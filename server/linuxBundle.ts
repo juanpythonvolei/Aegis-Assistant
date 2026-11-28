@@ -2454,6 +2454,73 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, message: 'Ponte com Aegis Cloud iniciada.' });
   }
 
+  if (pathname === '/google/oauth/resolve-url' && req.method === 'GET') {
+    const settings = loadLocalSettings();
+    const requested = (url.searchParams.get('origin') || settings.cloudOrigin || process.env.AEGIS_CLOUD_URL || '').trim().replace(/\\/+$/, '');
+    const candidates = [];
+    if (requested) candidates.push(requested);
+    if (requested && requested.includes('ais-pre-')) {
+      candidates.push(requested.replace('ais-pre-', 'ais-dev-'));
+    }
+    const devDefault = 'https://ais-dev-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app';
+    if (!candidates.includes(devDefault)) candidates.push(devDefault);
+
+    let resolvedOrigin = requested || devDefault;
+    let reachable = false;
+    let lastStatus = 0;
+    for (const cand of candidates) {
+      if (!/^https?:\\/\\//i.test(cand)) continue;
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 3200);
+      try {
+        const probe = await fetch(cand + '/', { method: 'GET', redirect: 'manual', signal: controller.signal });
+        lastStatus = probe.status;
+        if (probe.status !== 404 && probe.status < 500) {
+          resolvedOrigin = cand;
+          reachable = true;
+          clearTimeout(t);
+          break;
+        }
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    if (reachable && resolvedOrigin !== settings.cloudOrigin) {
+      try { saveLocalSettings({ cloudOrigin: resolvedOrigin }); } catch {}
+    }
+    return sendJson(res, 200, {
+      ok: reachable,
+      origin: resolvedOrigin,
+      reachable,
+      status: lastStatus,
+      fallbackUsed: Boolean(requested && resolvedOrigin !== requested),
+    });
+  }
+
+  if (pathname === '/google/push-to-mesh' && req.method === 'POST') {
+    const cloud = loadCloudConnections();
+    if (!cloud.google?.token) {
+      return sendJson(res, 400, { ok: false, error: 'Conecte sua conta Google neste PC primeiro.' });
+    }
+    const peers = getUnifiedMeshPeers();
+    let synced = 0;
+    const errors = [];
+    for (const p of peers) {
+      if (!p.lanIp) continue;
+      const r = await sendLanP2pCommand(
+        p.lanIp,
+        p.meshPort || LAN_MESH_PORT,
+        'google_auth_sync',
+        { accessToken: cloud.google.token, email: cloud.google.email || '' },
+        p.id
+      );
+      if (r.ok) synced++;
+      else errors.push((p.name || p.id) + ': ' + (r.error || 'falhou'));
+    }
+    return sendJson(res, 200, { ok: synced > 0, synced, errors });
+  }
+
   // ===== Unified Multi-Transport Mesh Endpoints (Loopback Auth Required) =====
   if (pathname === '/mesh/status' && req.method === 'GET') {
     return sendJson(res, 200, getMeshStatusSnapshot());
@@ -2468,8 +2535,29 @@ const server = http.createServer(async (req, res) => {
     }
     const adbList = await listAdbDevicesDesktop();
     adbPeersCache = adbList;
-    await new Promise((r) => setTimeout(r, 650));
+    await probeKnownLanPeers();
+    await new Promise((r) => setTimeout(r, 500));
     return sendJson(res, 200, { ok: true, ...getMeshStatusSnapshot() });
+  }
+
+  if (pathname === '/mesh/connect-ip' && req.method === 'POST') {
+    try {
+      const body = await readBody(req);
+      const rawIp = String(body.ip || '').trim().replace(/^https?:\\/\\//i, '').split('/')[0];
+      const hostParts = rawIp.split(':');
+      const ip = hostParts[0].trim();
+      const port = Number(body.port || hostParts[1] || LAN_MESH_PORT) || LAN_MESH_PORT;
+      if (!isPrivateLanIp(ip)) {
+        return sendJson(res, 400, { ok: false, error: 'Informe um IP privado da mesma rede Wi-Fi (ex: 192.168.1.45).' });
+      }
+      const connected = await connectLanPeerByIp(ip, port);
+      if (!connected.ok) {
+        return sendJson(res, 400, connected);
+      }
+      return sendJson(res, 200, { ok: true, peer: connected.peer, ...getMeshStatusSnapshot() });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
   }
 
   if (pathname === '/mesh/config' && req.method === 'POST') {
@@ -2555,6 +2643,7 @@ function loadMeshConfig() {
       if (parsed && parsed.deviceId) {
         if (typeof parsed.autoPairLan !== 'boolean') parsed.autoPairLan = true;
         if (!parsed.peerKeys || typeof parsed.peerKeys !== 'object') parsed.peerKeys = {};
+        if (!parsed.peerHints || typeof parsed.peerHints !== 'object') parsed.peerHints = {};
         return parsed;
       }
     }
@@ -2565,6 +2654,7 @@ function loadMeshConfig() {
     lanDiscovery: true,
     autoPairLan: true,
     peerKeys: {},
+    peerHints: {},
   };
   try {
     fs.writeFileSync(MESH_CONFIG_FILE, JSON.stringify(fresh, null, 2), { mode: 0o600 });
@@ -2591,18 +2681,23 @@ function isPrivateLanIp(rawIp) {
 }
 
 function getLanIpv4Addresses() {
-  const ips = [];
+  const ranked = [];
   try {
     const nets = os.networkInterfaces();
-    for (const ifaces of Object.values(nets)) {
+    for (const [ifName, ifaces] of Object.entries(nets)) {
+      const virtualIf = /^(docker|br-|veth|virbr|cni|flannel|tailscale|wg|tun|tap|lo)/i.test(ifName);
       for (const iface of ifaces || []) {
         if (iface && iface.family === 'IPv4' && !iface.internal && iface.address) {
-          ips.push(iface.address);
+          const score =
+            (virtualIf ? 100 : 0) +
+            (iface.address.startsWith('192.168.') ? 0 : iface.address.startsWith('10.') ? 5 : 20);
+          ranked.push({ ip: iface.address, score });
         }
       }
     }
   } catch {}
-  return ips;
+  ranked.sort((a, b) => a.score - b.score);
+  return Array.from(new Set(ranked.map((r) => r.ip)));
 }
 
 function getEffectiveMeshSecret(peerId = '') {
@@ -2734,10 +2829,14 @@ function startLanDiscovery() {
       setInterval(() => {
         const now = Date.now();
         for (const [k, v] of lanPeers.entries()) {
-          if (now - v.lastSeen > 35_000) lanPeers.delete(k);
+          if (now - v.lastSeen > 75_000) lanPeers.delete(k);
         }
         sendLanBroadcast(buildLanBeaconPacket('aegis-mesh-v1'));
       }, 3500);
+      setInterval(() => {
+        void probeKnownLanPeers();
+      }, 15_000);
+      setTimeout(() => { void probeKnownLanPeers(); }, 1800);
     });
   } catch (e) {
     console.warn('[Aegis LAN Mesh] Falha ao iniciar UDP discovery:', e.message);
@@ -2797,48 +2896,165 @@ async function handleLocalMeshCommand(commandType, payload = {}, fromName = 'pee
     const out = await execNative(cmd, HOME);
     return { ok: true, output: out };
   }
+  if (commandType === 'google_auth_request') {
+    const cloud = loadCloudConnections();
+    if (!cloud.google?.token) {
+      return { ok: false, error: 'Google Workspace ainda não conectado neste PC.' };
+    }
+    return {
+      ok: true,
+      output: {
+        connected: true,
+        accessToken: cloud.google.token,
+        email: cloud.google.email || '',
+      },
+    };
+  }
+  if (commandType === 'google_auth_sync') {
+    const tok = String(payload.accessToken || '').trim();
+    const email = String(payload.email || '').trim();
+    if (!tok) return { ok: false, error: 'accessToken obrigatório.' };
+    const cloud = loadCloudConnections();
+    cloud.google = { token: tok, email: email || cloud.google?.email || 'Google User', updatedAt: new Date().toISOString() };
+    saveCloudConnections(cloud);
+    void runFullGoogleWorkspaceSync(tok, cloud.google.email).catch(() => {});
+    return { ok: true, output: { synced: true, email: cloud.google.email } };
+  }
   return { ok: false, error: 'Comando de malha não suportado no Desktop: ' + commandType };
 }
 
+function recordLanPeerHint(peerId, lanIp, meshPort, name, platform) {
+  if (!peerId || !isPrivateLanIp(lanIp)) return;
+  try {
+    const cfg = loadMeshConfig();
+    cfg.peerHints = cfg.peerHints || {};
+    cfg.peerHints[peerId] = {
+      lanIp,
+      meshPort: Number(meshPort || LAN_MESH_PORT),
+      name: String(name || peerId).slice(0, 80),
+      platform: String(platform || 'android'),
+      updatedAt: Date.now(),
+    };
+    saveMeshConfig(cfg);
+  } catch {}
+}
+
 const handshakeInFlight = new Set();
-async function ensureLanPeerHandshake(peerId, lanIp, meshPort = LAN_MESH_PORT) {
-  if (!peerId || !lanIp || !isPrivateLanIp(lanIp)) return '';
+async function ensureLanPeerHandshake(peerId, lanIp, meshPort = LAN_MESH_PORT, forceRefresh = false) {
+  if (!lanIp || !isPrivateLanIp(lanIp)) return '';
   const cfg = loadMeshConfig();
-  if (cfg.peerKeys && cfg.peerKeys[peerId]) return cfg.peerKeys[peerId];
+  if (!forceRefresh && peerId && cfg.peerKeys && cfg.peerKeys[peerId]) return cfg.peerKeys[peerId];
   if (cfg.autoPairLan === false) return '';
-  if (handshakeInFlight.has(peerId)) return '';
-  handshakeInFlight.add(peerId);
+  const flightKey = peerId || lanIp;
+  if (handshakeInFlight.has(flightKey)) return (peerId && cfg.peerKeys && cfg.peerKeys[peerId]) || '';
+  handshakeInFlight.add(flightKey);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const offeredKey = crypto.randomBytes(32).toString('hex');
+    const offeredKey = (peerId && cfg.peerKeys && cfg.peerKeys[peerId]) || crypto.randomBytes(32).toString('hex');
+    const myId = cloudSelfId || cfg.deviceId;
+    const myIps = getLanIpv4Addresses();
     const resp = await fetch('http://' + lanIp + ':' + (meshPort || LAN_MESH_PORT) + '/mesh/handshake', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        peerId: cloudSelfId || cfg.deviceId,
+        peerId: myId,
+        deviceId: myId,
         name: os.hostname() + (IS_WIN ? ' (Windows)' : ' (Linux)'),
         platform: IS_WIN ? 'windows' : 'linux',
+        lanIp: myIps[0] || '',
+        lanIps: myIps,
         meshPort: LAN_MESH_PORT,
         offeredKey,
+        proposedSecret: offeredKey,
       }),
       signal: controller.signal,
     });
     const data = await resp.json().catch(() => null);
-    if (resp.ok && data && data.ok && typeof data.sharedKey === 'string' && data.sharedKey.length >= 32) {
+    const shared = data && (typeof data.sharedKey === 'string' && data.sharedKey.length >= 32
+      ? data.sharedKey
+      : (typeof data.sharedSecret === 'string' && data.sharedSecret.length >= 32 ? data.sharedSecret : ''));
+    if (resp.ok && data && data.ok && shared) {
+      const resolvedId = String(data.deviceId || data.peerId || peerId || ('lan_' + lanIp)).trim();
+      const resolvedName = String(data.name || resolvedId).slice(0, 80);
+      const resolvedPlatform = String(data.platform || 'android');
       const latest = loadMeshConfig();
       latest.peerKeys = latest.peerKeys || {};
-      latest.peerKeys[peerId] = data.sharedKey;
-      if (data.deviceId && data.deviceId !== peerId) latest.peerKeys[data.deviceId] = data.sharedKey;
+      if (peerId) latest.peerKeys[peerId] = shared;
+      latest.peerKeys[resolvedId] = shared;
+      latest.peerHints = latest.peerHints || {};
+      latest.peerHints[resolvedId] = {
+        lanIp,
+        meshPort: Number(meshPort || LAN_MESH_PORT),
+        name: resolvedName,
+        platform: resolvedPlatform,
+        updatedAt: Date.now(),
+      };
       saveMeshConfig(latest);
-      return data.sharedKey;
+      lanPeers.set(resolvedId, {
+        id: resolvedId,
+        name: resolvedName,
+        platform: resolvedPlatform,
+        lanIp,
+        meshPort: Number(meshPort || LAN_MESH_PORT),
+        authMode: 'auto_lan_pair',
+        capabilities: ['ping', 'telemetry', 'list_files', 'read_file', 'clipboard_sync'],
+        lastSeen: Date.now(),
+      });
+      return shared;
     }
   } catch {}
   finally {
     clearTimeout(timer);
-    handshakeInFlight.delete(peerId);
+    handshakeInFlight.delete(flightKey);
   }
   return '';
+}
+
+async function connectLanPeerByIp(lanIp, meshPort = LAN_MESH_PORT) {
+  const shared = await ensureLanPeerHandshake('', lanIp, meshPort, true);
+  if (shared) {
+    const found = Array.from(lanPeers.values()).find((p) => p.lanIp === lanIp);
+    return { ok: true, peer: found || { lanIp, meshPort } };
+  }
+  return {
+    ok: false,
+    error: 'Não foi possível alcançar o Aegis em ' + lanIp + ':' + meshPort + '. Verifique se o app está aberto no mesmo Wi-Fi.',
+  };
+}
+
+async function probeKnownLanPeers() {
+  const targets = new Map();
+  const cfg = loadMeshConfig();
+  for (const [pid, hint] of Object.entries(cfg.peerHints || {})) {
+    if (hint && isPrivateLanIp(hint.lanIp)) {
+      targets.set(hint.lanIp + ':' + (hint.meshPort || LAN_MESH_PORT), { peerId: pid, lanIp: hint.lanIp, meshPort: hint.meshPort || LAN_MESH_PORT });
+    }
+  }
+  for (const p of lanPeers.values()) {
+    if (p && isPrivateLanIp(p.lanIp)) {
+      targets.set(p.lanIp + ':' + (p.meshPort || LAN_MESH_PORT), { peerId: p.id, lanIp: p.lanIp, meshPort: p.meshPort || LAN_MESH_PORT });
+    }
+  }
+  for (const a of adbPeersCache || []) {
+    if (a && a.serial) {
+      if (a.serial.includes(':')) {
+        const ip = a.serial.split(':')[0];
+        if (isPrivateLanIp(ip)) targets.set(ip + ':' + LAN_MESH_PORT, { peerId: '', lanIp: ip, meshPort: LAN_MESH_PORT });
+      } else {
+        try {
+          const r = await runAdbDesktop(['-s', a.serial, 'shell', 'ip', 'route'], 2000);
+          const m = r.ok && r.stdout ? r.stdout.match(/src\\s+(\\d{1,3}(?:\\.\\d{1,3}){3})/) : null;
+          if (m && m[1] && isPrivateLanIp(m[1])) {
+            targets.set(m[1] + ':' + LAN_MESH_PORT, { peerId: '', lanIp: m[1], meshPort: LAN_MESH_PORT });
+          }
+        } catch {}
+      }
+    }
+  }
+  await Promise.all(
+    Array.from(targets.values()).slice(0, 8).map((t) => ensureLanPeerHandshake(t.peerId, t.lanIp, t.meshPort, true).catch(() => ''))
+  );
 }
 
 function startLanMeshServer() {
@@ -2852,6 +3068,7 @@ function startLanMeshServer() {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({
           deviceId: cloudSelfId || cfg.deviceId,
+          peerId: cloudSelfId || cfg.deviceId,
           name: os.hostname() + (IS_WIN ? ' (Windows)' : ' (Linux)'),
           platform: IS_WIN ? 'windows' : 'linux',
           lanIps: getLanIpv4Addresses(),
@@ -2881,34 +3098,50 @@ function startLanMeshServer() {
         }
         try {
           const body = JSON.parse(rawBody || '{}');
-          const peerId = String(body.peerId || '').trim().slice(0, 80);
+          const peerId = String(body.peerId || body.deviceId || '').trim().slice(0, 80);
           if (!peerId) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: false, error: 'peerId obrigatório.' }));
           }
-          const offered = String(body.offeredKey || '').trim();
+          const offered = String(body.offeredKey || body.proposedSecret || '').trim();
           const existing = cfg.peerKeys && cfg.peerKeys[peerId];
           const sharedKey = existing || (/^[a-f0-9]{64}$/i.test(offered) ? offered : crypto.randomBytes(32).toString('hex'));
           cfg.peerKeys = cfg.peerKeys || {};
           cfg.peerKeys[peerId] = sharedKey;
+          const peerName = String(body.name || peerId).slice(0, 80);
+          const peerPlatform = String(body.platform || 'android');
+          const peerMeshPort = Number(body.meshPort || LAN_MESH_PORT);
+          const peerLanIp = isPrivateLanIp(remoteIp) ? remoteIp : (isPrivateLanIp(body.lanIp) ? String(body.lanIp) : remoteIp);
+          cfg.peerHints = cfg.peerHints || {};
+          cfg.peerHints[peerId] = {
+            lanIp: peerLanIp,
+            meshPort: peerMeshPort,
+            name: peerName,
+            platform: peerPlatform,
+            updatedAt: Date.now(),
+          };
           saveMeshConfig(cfg);
           lanPeers.set(peerId, {
             id: peerId,
-            name: String(body.name || peerId).slice(0, 80),
-            platform: String(body.platform || 'android'),
-            lanIp: remoteIp,
-            meshPort: Number(body.meshPort || LAN_MESH_PORT),
+            name: peerName,
+            platform: peerPlatform,
+            lanIp: peerLanIp,
+            meshPort: peerMeshPort,
             authMode: 'auto_lan_pair',
-            capabilities: ['ping', 'telemetry', 'list_files', 'read_file', 'clipboard_sync'],
+            capabilities: Array.isArray(body.capabilities) ? body.capabilities : ['ping', 'telemetry', 'list_files', 'read_file', 'clipboard_sync'],
             lastSeen: Date.now(),
           });
+          const selfId = cloudSelfId || cfg.deviceId;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({
             ok: true,
-            deviceId: cloudSelfId || cfg.deviceId,
+            deviceId: selfId,
+            peerId: selfId,
             name: os.hostname() + (IS_WIN ? ' (Windows)' : ' (Linux)'),
             platform: IS_WIN ? 'windows' : 'linux',
             sharedKey,
+            sharedSecret: sharedKey,
+            autoPaired: true,
           }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -2946,6 +3179,19 @@ function startLanMeshServer() {
         }
         try {
           const parsed = JSON.parse(rawBody || '{}');
+          if (peerHdr && isPrivateLanIp(remoteIp)) {
+            const existingPeer = lanPeers.get(peerHdr);
+            lanPeers.set(peerHdr, {
+              id: peerHdr,
+              name: String(parsed.fromName || existingPeer?.name || peerHdr).slice(0, 80),
+              platform: existingPeer?.platform || 'android',
+              lanIp: remoteIp,
+              meshPort: existingPeer?.meshPort || LAN_MESH_PORT,
+              authMode: 'auto_lan_pair',
+              capabilities: existingPeer?.capabilities || ['ping', 'telemetry', 'list_files', 'read_file', 'clipboard_sync'],
+              lastSeen: Date.now(),
+            });
+          }
           const out = await handleLocalMeshCommand(String(parsed.commandType || ''), parsed.payload || {}, String(parsed.fromName || 'LAN Peer'));
           res.writeHead(out.ok ? 200 : 400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify(out));
@@ -3587,7 +3833,7 @@ Categories=Utility;System;
 const LOCAL_UI_HTML = getLocalHoloUiHtml({
   platformMode: 'desktop',
   appVersion: '2.1.0',
-  defaultCloudOrigin: process.env.APP_URL || 'https://ais-pre-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app',
+  defaultCloudOrigin: process.env.APP_URL || 'https://ais-dev-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app',
 });
 
 const README_MD = `# Aegis — Assistente Local Linux + Google Workspace

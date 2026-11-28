@@ -51,7 +51,14 @@ import {
   formatTierLabel,
   streamAssistantTurn,
 } from './lib/assistantStream';
-import { getAccessToken, googleSignIn, initAuth, logout } from './lib/firebaseAuth';
+import {
+  consumeGoogleRedirectResult,
+  getAccessToken,
+  googleSignIn,
+  googleSignInRedirect,
+  initAuth,
+  logout,
+} from './lib/firebaseAuth';
 import {
   confirmLocalAction,
   DEFAULT_LOCAL_DAEMON_URL,
@@ -145,6 +152,36 @@ export default function App() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [localBridgeReturnHref, setLocalBridgeReturnHref] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const redirectRes = await consumeGoogleRedirectResult();
+      if (!active || !redirectRes?.accessToken) return;
+      setGoogleUser(redirectRes.user);
+      setAccessToken(redirectRes.accessToken);
+      try {
+        const storedReturn = sessionStorage.getItem('aegis_local_google_return_to');
+        if (storedReturn) {
+          sessionStorage.removeItem('aegis_local_google_return_to');
+          const hash = new URLSearchParams();
+          hash.set('access_token', redirectRes.accessToken);
+          if (redirectRes.user.email || redirectRes.user.displayName) {
+            hash.set('email', redirectRes.user.email || redirectRes.user.displayName || '');
+          }
+          const href = `${storedReturn}#${hash.toString()}`;
+          setLocalBridgeReturnHref(href);
+          window.location.href = href;
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Local Operation Mode & Google ↔ Local Sync state
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('cloud');
@@ -812,8 +849,24 @@ export default function App() {
   };
 
   const localBridgeParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const isLocalGoogleConnectBridge = localBridgeParams?.get('aegis_local_google_connect') === '1';
-  const rawReturnTo = localBridgeParams?.get('return_to') || 'http://127.0.0.1:3847/google/oauth/receive';
+  const storedBridgeReturn =
+    typeof window !== 'undefined'
+      ? (() => {
+          try {
+            return sessionStorage.getItem('aegis_local_google_return_to');
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+  const isLocalGoogleConnectBridge =
+    localBridgeParams?.get('aegis_local_google_connect') === '1' ||
+    Boolean(storedBridgeReturn) ||
+    Boolean(localBridgeReturnHref);
+  const rawReturnTo =
+    localBridgeParams?.get('return_to') ||
+    storedBridgeReturn ||
+    'http://127.0.0.1:3847/google/oauth/receive';
   const isAndroidDeepLinkReturn = /^aegis:\/\/oauth\/callback$/i.test(rawReturnTo);
   const safeLocalReturnTo =
     isAndroidDeepLinkReturn ||
@@ -826,17 +879,53 @@ export default function App() {
       const hash = new URLSearchParams();
       hash.set('access_token', token);
       if (email) hash.set('email', email);
-      window.location.href = `${safeLocalReturnTo}#${hash.toString()}`;
+      const href = `${safeLocalReturnTo}#${hash.toString()}`;
+      setLocalBridgeReturnHref(href);
+      try {
+        sessionStorage.removeItem('aegis_local_google_return_to');
+      } catch {
+        // ignore
+      }
+      window.location.href = href;
+    };
+
+    const startRedirectFlow = async () => {
+      setAuthError(null);
+      try {
+        sessionStorage.setItem('aegis_local_google_return_to', safeLocalReturnTo);
+      } catch {
+        // ignore
+      }
+      await googleSignInRedirect();
     };
 
     const handleLocalBridgeGoogleClick = async () => {
+      setAuthError(null);
       try {
+        if (isAndroidDeepLinkReturn) {
+          await startRedirectFlow();
+          return;
+        }
         const res = await googleSignIn();
         if (res.accessToken) {
           forwardTokenToLocal(res.accessToken, res.user.email || res.user.displayName);
         }
       } catch (err: unknown) {
-        setAuthError(err instanceof Error ? err.message : 'Falha ao autenticar com Google.');
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (/popup|blocked|closed|cancelled|operation-not-supported/i.test(msg)) {
+          try {
+            await startRedirectFlow();
+            return;
+          } catch (redirectErr: unknown) {
+            setAuthError(
+              redirectErr instanceof Error
+                ? redirectErr.message
+                : 'Falha ao redirecionar para login Google.'
+            );
+            return;
+          }
+        }
+        setAuthError(msg || 'Falha ao autenticar com Google.');
       }
     };
 
@@ -864,7 +953,15 @@ export default function App() {
             </div>
           )}
           <div className="space-y-2.5">
-            {accessToken && (
+            {localBridgeReturnHref && (
+              <a
+                href={localBridgeReturnHref}
+                className="block w-full rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors cursor-pointer"
+              >
+                Autenticado! Toque aqui para voltar ao {isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}
+              </a>
+            )}
+            {accessToken && !localBridgeReturnHref && (
               <button
                 type="button"
                 onClick={() => forwardTokenToLocal(accessToken, googleUser?.email || aegisUser?.email)}
@@ -880,7 +977,7 @@ export default function App() {
             >
               <div className="gsi-material-button-content-wrapper">
                 <span className="gsi-material-button-contents">
-                  Entrar com Google e Sincronizar Aegis Local
+                  Entrar com Google e Sincronizar {isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}
                 </span>
               </div>
             </button>

@@ -16,7 +16,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   const defaultCloudOrigin = (
     options?.defaultCloudOrigin ||
     process.env.APP_URL ||
-    'https://ais-pre-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app'
+    'https://ais-dev-gamd6ug3axhvddvr55mbne-702819737353.us-east1.run.app'
   ).replace(/\/+$/, '');
 
   const isAndroid = platformMode === 'android';
@@ -1756,7 +1756,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   };
 
   // ===== Google OAuth 1-Click & Direct Popup Flow =====
-  window.connectGoogleOneClick = function() {
+  window.connectGoogleOneClick = async function() {
     var origin = (state.cloudOrigin || DEFAULT_CLOUD_ORIGIN || '').replace(/\\/+$/, '');
     if (!origin) {
       state.settingsTab = 'google';
@@ -1766,7 +1766,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     }
     if (IS_ANDROID_BRIDGE && window.AegisAndroid) {
       if (window.AegisAndroid.connectGoogleWorkspace) {
-        toast('Abrindo login Google seguro no navegador...');
+        toast('Verificando servidor e abrindo login Google seguro...');
         window.AegisAndroid.connectGoogleWorkspace(origin);
         return;
       }
@@ -1775,6 +1775,18 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         return;
       }
     }
+    try {
+      toast('Verificando servidor de autenticação Google...');
+      var resolved = await api('/google/oauth/resolve-url?origin=' + encodeURIComponent(origin));
+      if (!resolved || !resolved.reachable) {
+        state.settingsTab = 'google';
+        openModule('settings');
+        toast('Aegis Web não acessível nesta URL (404). Use a opção Google OAuth Client ID ou abra o Aegis Web primeiro.');
+        return;
+      }
+      origin = resolved.origin || origin;
+      state.cloudOrigin = origin;
+    } catch (e) {}
     var returnTo = window.location.origin + '/google/oauth/receive';
     var url = origin + '/?aegis_local_google_connect=1&return_to=' + encodeURIComponent(returnTo);
     var popup = window.open(url, 'aegis_google_oauth', 'width=540,height=680,menubar=no,toolbar=no');
@@ -1783,6 +1795,58 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     } else {
       toast('Conclua o login Google na janela aberta...');
     }
+  };
+
+  window.pullGoogleFromPcWifi = async function() {
+    if (!IS_ANDROID_BRIDGE || !window.AegisAndroid || !window.AegisAndroid.pullGoogleFromMesh) return;
+    try {
+      toast('Sincronizando conta Google direto do seu PC via Wi-Fi...');
+      var res = JSON.parse(window.AegisAndroid.pullGoogleFromMesh() || '{}');
+      if (res && res.ok) {
+        await refreshStatusAndGoogle();
+        if (state.activeModule === 'settings' || state.activeModule === 'devices') renderModuleContent();
+        toast('Google conectado via Wi-Fi' + (res.email ? ': ' + res.email : '!'));
+      } else {
+        toast((res && res.error) || 'Conecte o Google no PC primeiro e mantenha ambos no mesmo Wi-Fi.');
+      }
+    } catch (e) { toast(e.message || 'Falha ao sincronizar Google do PC.'); }
+  };
+
+  window.pushGoogleToLanDevices = async function() {
+    if (IS_ANDROID_BRIDGE) return;
+    try {
+      toast('Enviando sessão Google para dispositivos no Wi-Fi...');
+      var res = await api('/google/push-to-mesh', { method: 'POST', body: {} });
+      if (res && res.ok) {
+        toast('Google sincronizado com ' + res.synced + ' dispositivo(s) no Wi-Fi!');
+      } else {
+        toast((res && res.error) || (res && res.errors && res.errors.join(' | ')) || 'Nenhum Android encontrado na malha Wi-Fi.');
+      }
+    } catch (e) { toast(e.message); }
+  };
+
+  window.connectMeshByIp = async function() {
+    var inp = document.getElementById('mesh-direct-ip');
+    var ip = inp ? inp.value.trim() : '';
+    if (!ip) { toast('Digite o IP Wi-Fi do outro aparelho (ex: 192.168.1.45).'); return; }
+    try {
+      toast('Conectando diretamente em ' + ip + '...');
+      var res;
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.connectLanPeerByIp) {
+        res = JSON.parse(window.AegisAndroid.connectLanPeerByIp(ip) || '{}');
+        await loadMeshStatus();
+      } else {
+        res = await api('/mesh/connect-ip', { method: 'POST', body: { ip: ip } });
+        if (res && res.peers) state.meshStatus = res;
+      }
+      if (res && res.ok) {
+        if (inp) inp.value = '';
+        toast('Dispositivo conectado e pareado em ' + ip + '!');
+        if (state.activeModule === 'devices') renderModuleContent();
+      } else {
+        toast((res && res.error) || 'Não foi possível conectar neste IP.');
+      }
+    } catch (e) { toast(e.message); }
   };
 
   window.onAndroidGoogleConnected = function(email) {
@@ -2606,6 +2670,11 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
     }
 
+    html += '<div style="padding:10px 12px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
+      + '<input id="mesh-direct-ip" class="inp mono" style="flex:1;min-width:170px;" placeholder="' + (IS_ANDROID_BRIDGE ? 'IP do PC no Wi-Fi (ex: 192.168.1.10)' : 'IP do Android no Wi-Fi (ex: 192.168.1.45)') + '" />'
+      + '<button class="btn sm cyan" onclick="connectMeshByIp()">Conectar por IP</button>'
+      + '</div>';
+
     html += '<div style="padding:12px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);display:flex;flex-direction:column;gap:8px;">'
       + '<div style="font-size:12px;font-weight:700;color:#fff;">Área de Transferência Instantânea (PC ↔ Android)</div>'
       + '<div style="display:flex;gap:6px;">'
@@ -2636,6 +2705,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         + '</div>'
         + '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
         + '<button class="gsi-material-button" onclick="connectGoogleOneClick()">' + ICONS.googleG + '<span>' + (stJson.googleConnected ? ('Google: ' + esc(stJson.googleEmail || 'Conectado')) : 'Conectar Google Workspace') + '</span></button>'
+        + '<button class="btn emerald" onclick="pullGoogleFromPcWifi()">Puxar Google do PC (Wi-Fi)</button>'
         + '<button class="btn cyan" onclick="openRemoteHudExternal(document.getElementById(\\'and-origin\\') ? document.getElementById(\\'and-origin\\').value : \\'\\')">Abrir HUD Web (Chrome)</button>'
         + '</div>'
         + '<details style="border-top:1px solid rgba(255,255,255,0.08);padding-top:10px;">'
@@ -3112,12 +3182,13 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       if (connected) {
         html += (IS_ANDROID_BRIDGE
           ? '<button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web (Chrome)</button>'
-          : '<button class="btn emerald sm" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar Agora</button>')
+          : '<button class="btn emerald sm" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar Agora</button><button class="btn cyan sm" onclick="pushGoogleToLanDevices()">Enviar p/ Android (Wi-Fi)</button>')
           + '<button class="btn danger sm" onclick="disconnectGoogle()">Desconectar</button>';
       } else {
         html += '<button class="gsi-material-button" onclick="connectGoogleOneClick()">' + ICONS.googleG + '<span>Conectar com Google (1 Clique)</span></button>';
         if (IS_ANDROID_BRIDGE) {
-          html += '<button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web (Chrome)</button>';
+          html += '<button class="btn emerald sm" onclick="pullGoogleFromPcWifi()">Puxar Google do PC (Wi-Fi)</button>'
+            + '<button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web (Chrome)</button>';
         }
       }
       html += '</div></div>';
