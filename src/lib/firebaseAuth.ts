@@ -26,7 +26,10 @@ const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
   provider.addScope(scope);
 }
-provider.setCustomParameters({ prompt: 'consent' });
+provider.setCustomParameters({
+  prompt: 'select_account',
+  include_granted_scopes: 'true',
+});
 
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
@@ -70,7 +73,10 @@ export async function googleSignInRedirect(): Promise<void> {
   await signInWithRedirect(auth, provider);
 }
 
-export async function consumeGoogleRedirectResult(): Promise<{ user: User; accessToken: string } | null> {
+export async function consumeGoogleRedirectResult(): Promise<{
+  user: User;
+  accessToken: string;
+} | null> {
   try {
     isSigningIn = true;
     const result = await getRedirectResult(auth);
@@ -79,8 +85,6 @@ export async function consumeGoogleRedirectResult(): Promise<{ user: User; acces
     if (!credential?.accessToken) return null;
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
-  } catch {
-    return null;
   } finally {
     isSigningIn = false;
   }

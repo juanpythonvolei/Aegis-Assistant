@@ -2310,6 +2310,38 @@ object AegisConfig {
         }
     }
 
+    fun savePeerHint(ctx: Context, peerId: String, lanIp: String, meshPort: Int) {
+        if (peerId.isBlank() || lanIp.isBlank()) return
+        try {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString("mesh_peer_hints", "{}") ?: "{}"
+            val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            obj.put(peerId, JSONObject().apply {
+                put("lanIp", lanIp.trim())
+                put("meshPort", meshPort)
+                put("updatedAt", System.currentTimeMillis())
+            })
+            prefs.edit().putString("mesh_peer_hints", obj.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun getSavedPeerHints(ctx: Context): List<Triple<String, String, Int>> {
+        val list = mutableListOf<Triple<String, String, Int>>()
+        try {
+            val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("mesh_peer_hints", "{}") ?: "{}"
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val pid = keys.next()
+                val item = obj.optJSONObject(pid) ?: continue
+                val ip = item.optString("lanIp", "").trim()
+                val port = item.optInt("meshPort", LAN_MESH_PORT)
+                if (ip.isNotBlank()) list.add(Triple(pid, ip, port))
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
     fun getGoogleEmail(ctx: Context): String {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("google_email", "") ?: ""
     }
@@ -2671,6 +2703,24 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun openUrlInSystemBrowser(url: String) {
+        val normalized = AegisConfig.normalizeOrigin(url)
+        val uri = try { Uri.parse(url) } catch (_: Exception) { null }
+        val scheme = uri?.scheme?.lowercase() ?: ""
+        if (uri == null || (scheme != "http" && scheme != "https") || normalized.isBlank()) {
+            Toast.makeText(this, "URL invalida para abrir no navegador.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(browserIntent)
+        } catch (_: Exception) {
+            openUrlInCustomTab(url)
+        }
+    }
+
     private fun openUrlInCustomTab(url: String) {
         val normalized = AegisConfig.normalizeOrigin(url)
         val uri = try { Uri.parse(url) } catch (_: Exception) { null }
@@ -2911,7 +2961,7 @@ class MainActivity : AppCompatActivity() {
                 if (reachable) {
                     val returnTo = Uri.encode("aegis://oauth/callback")
                     val oauthUrl = resolvedOrigin + "/?aegis_local_google_connect=1&return_to=" + returnTo
-                    openUrlInCustomTab(oauthUrl)
+                    openUrlInSystemBrowser(oauthUrl)
                 } else {
                     Thread {
                         val pulled = AegisForegroundService.pullGoogleAuthFromLanSync(this@MainActivity)
@@ -3252,6 +3302,52 @@ class MainActivity : AppCompatActivity() {
                 }.toString()
             }
         }
+
+        @JavascriptInterface
+        fun saveManualGoogleToken(token: String?, email: String?): String {
+            return try {
+                val cleanTok = (token ?: "").trim()
+                if (cleanTok.length < 16) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("error", "Cole um token OAuth Google valido (comeca com ya29...).")
+                    }.toString()
+                }
+                var resolvedEmail = (email ?: "").trim()
+                if (resolvedEmail.isBlank()) {
+                    try {
+                        val conn = (URL("https://www.googleapis.com/oauth2/v2/userinfo").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            setRequestProperty("Authorization", "Bearer " + cleanTok)
+                            connectTimeout = 4000
+                            readTimeout = 4000
+                        }
+                        try {
+                            if (conn.responseCode in 200..299) {
+                                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                                val uObj = JSONObject(txt)
+                                resolvedEmail = uObj.optString("email", "").ifBlank { uObj.optString("name", "") }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    } catch (_: Exception) {}
+                }
+                AegisConfig.setGoogleAccessToken(this@MainActivity, cleanTok)
+                if (resolvedEmail.isNotBlank()) AegisConfig.setGoogleEmail(this@MainActivity, resolvedEmail)
+                AegisForegroundService.ensureLanMeshStarted(applicationContext)
+                AegisForegroundService.triggerLanProbe(this@MainActivity)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("email", resolvedEmail)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao salvar token Google")
+                }.toString()
+            }
+        }
     }
 }
 `
@@ -3473,6 +3569,7 @@ class AegisForegroundService : Service() {
                         val resolvedId = respId.ifBlank { peerId.ifBlank { "lan_" + lanIp } }
                         if (peerId.isNotBlank()) AegisConfig.setPeerKey(ctx, peerId, shared)
                         AegisConfig.setPeerKey(ctx, resolvedId, shared)
+                        AegisConfig.savePeerHint(ctx, resolvedId, lanIp, meshPort)
                         lanPeers[resolvedId] = AegisMeshPeer(
                             id = resolvedId,
                             name = parsed.optString("name", resolvedId),
@@ -3538,6 +3635,15 @@ class AegisForegroundService : Service() {
                 try {
                     sendUdpBroadcast(buildBeaconPacket(ctx, "aegis-mesh-probe"))
                     sendUdpBroadcast(buildBeaconPacket(ctx, "aegis-mesh-v1"))
+                    if (AegisConfig.isAutoPairLanEnabled(ctx)) {
+                        for ((pid, ip, port) in AegisConfig.getSavedPeerHints(ctx)) {
+                            if (isPrivateLanIp(ip)) {
+                                meshScope.launch {
+                                    ensureLanPeerHandshake(ctx, pid, ip, port, forceRenew = true)
+                                }
+                            }
+                        }
+                    }
                 } catch (_: Exception) {}
             }
         }
@@ -3620,6 +3726,7 @@ class AegisForegroundService : Service() {
                                 status = "online",
                                 lastSeenMs = System.currentTimeMillis()
                             )
+                            AegisConfig.savePeerHint(appCtx, peerId, peerIp, peerPort)
                             val nowMs = System.currentTimeMillis()
                             val lastRep = lastUnicastReplyMs[peerId] ?: 0L
                             if (proto == "aegis-mesh-probe" || (nowMs - lastRep) > 4000L) {
@@ -3775,11 +3882,13 @@ class AegisForegroundService : Service() {
                     }
                     AegisConfig.setPeerKey(ctx, remotePeerId, finalSecret)
                     val remotePort = parsed.optInt("meshPort", AegisConfig.LAN_MESH_PORT)
+                    val cleanRemoteIp = remoteIp.removePrefix("::ffff:")
+                    AegisConfig.savePeerHint(ctx, remotePeerId, cleanRemoteIp, remotePort)
                     lanPeers[remotePeerId] = AegisMeshPeer(
                         id = remotePeerId,
                         name = parsed.optString("name", remotePeerId),
                         platform = parsed.optString("platform", "desktop"),
-                        lanIp = remoteIp.removePrefix("::ffff:"),
+                        lanIp = cleanRemoteIp,
                         meshPort = remotePort,
                         status = "online",
                         lastSeenMs = System.currentTimeMillis()

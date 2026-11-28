@@ -125,7 +125,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   }
   .spatial-panel {
     position: relative;
-    background: linear-gradient(155deg, rgba(13, 18, 28, 0.92), rgba(7, 10, 16, 0.94));
+    background: linear-gradient(155deg, rgba(13, 18, 28, 0.94), rgba(7, 10, 16, 0.96));
     border: 1px solid rgba(251, 191, 36, 0.22);
     border-radius: 26px;
     box-shadow:
@@ -135,8 +135,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       0 0 42px -18px rgba(245, 158, 11, 0.26);
     backdrop-filter: blur(22px) saturate(135%);
     -webkit-backdrop-filter: blur(22px) saturate(135%);
-    animation: spatial-panel-in 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
-    transform-style: preserve-3d;
+    animation: spatial-panel-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .spatial-card {
@@ -147,7 +146,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     box-shadow:
       0 14px 32px -18px rgba(0, 0, 0, 0.85),
       0 1px 0 rgba(255, 255, 255, 0.06) inset;
-    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.26s ease, box-shadow 0.26s ease, background 0.26s ease;
+    transition: border-color 0.22s ease, box-shadow 0.22s ease, background 0.22s ease;
   }
   .spatial-card:hover {
     border-color: rgba(251, 191, 36, 0.34);
@@ -155,7 +154,6 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       0 20px 38px -18px rgba(0, 0, 0, 0.9),
       0 0 26px -12px rgba(245, 158, 11, 0.32),
       0 1px 0 rgba(251, 191, 36, 0.16) inset;
-    transform: translateY(-2px);
   }
 
   @keyframes spatial-drawer-in {
@@ -644,15 +642,18 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   }
 
   .tab-bar {
-    display: inline-flex; align-items: center; gap: 4px;
+    display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;
     padding: 4px; border-radius: 13px;
     background: rgba(0,0,0,0.38); border: 1px solid rgba(255,255,255,0.08);
+    max-width: 100%;
   }
   .tab-btn {
     padding: 7px 12px; border-radius: 9px; font-size: 12px; font-weight: 600;
     border: none; background: transparent; color: var(--muted); cursor: pointer;
-    transition: all 0.2s ease; display: inline-flex; align-items: center; gap: 6px;
+    transition: background 0.18s ease, color 0.18s ease; display: inline-flex; align-items: center; gap: 6px;
+    touch-action: manipulation;
   }
+  .tab-btn:hover { color: #f8fafc; background: rgba(255,255,255,0.06); }
   .tab-btn.active {
     background: rgba(245, 158, 11, 0.18); color: var(--amber-soft);
     box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.34) inset;
@@ -1083,8 +1084,26 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     driveFolderId: 'root',
     driveBreadcrumbs: [{ id: 'root', name: 'Meu Drive' }],
     driveItems: [],
-    driveOpenFile: null
+    driveOpenFile: null,
+    driveLoading: false,
+    driveError: '',
+    driveAuthExpired: false,
+    driveSearch: '',
+    lastDevicesSig: '',
+    lastGooglePopHtml: ''
   };
+
+  function isUserEditingIn(containerId) {
+    try {
+      var box = document.getElementById(containerId);
+      var active = document.activeElement;
+      if (!box || !active || !box.contains(active)) return false;
+      var tag = (active.tagName || '').toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select';
+    } catch (e) {
+      return false;
+    }
+  }
 
   var MODULES = [
     { id: 'command', title: 'Orquestrador & Histórico', sub: 'Chat SSE em tempo real, subagentes e curadoria', icon: 'message' },
@@ -1100,7 +1119,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     return PLATFORM_MODE === 'android' || IS_ANDROID_BRIDGE;
   }
 
-  // ===== API Helper (STRICT: uses X-Aegis-Local-Token, NEVER overwrites Google Bearer!) =====
+  // ===== API Helper (STRICT: uses X-Aegis-Local-Token, NEVER confuses Google 401 with local auth!) =====
   async function api(path, opts) {
     opts = opts || {};
     var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
@@ -1115,7 +1134,8 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     var text = await res.text();
     var data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
-    if (res.status === 401 && !IS_ANDROID_BRIDGE) {
+    var isGoogleRoute = String(path || '').indexOf('/google/') === 0;
+    if (res.status === 401 && !IS_ANDROID_BRIDGE && !isGoogleRoute && !data.googleAuthExpired) {
       state.authenticated = false;
       state.token = '';
       localStorage.removeItem('aegis_local_token');
@@ -1735,11 +1755,14 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     if (!state.hasApiKey && !IS_ANDROID_BRIDGE) {
       html += '<div class="spatial-card" style="padding:12px;border-color:rgba(251,191,36,0.35);background:rgba(245,158,11,0.08);font-size:12px;color:var(--amber-soft);display:flex;align-items:center;justify-content:space-between;gap:10px;">'
         + '<span>Defina sua GEMINI_API_KEY para ativar os subagentes locais.</span>'
-        + '<button class="btn sm primary" onclick="state.settingsTab=\\'system\\'; openModule(\\'settings\\'); closeAllPopovers();">Configurar</button>'
+        + '<button class="btn sm primary" onclick="openSettingsSystemTab()">Configurar</button>'
         + '</div>';
     }
 
-    body.innerHTML = html;
+    if (html !== state.lastGooglePopHtml) {
+      state.lastGooglePopHtml = html;
+      body.innerHTML = html;
+    }
   }
 
   window.openRemoteHudExternal = function(customOrigin) {
@@ -1883,10 +1906,16 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   };
 
   window.addEventListener('message', function(ev) {
-    if (ev && ev.data && ev.data.type === 'aegis-google-oauth-complete') {
+    if (ev && ev.data && (ev.data.type === 'aegis-google-oauth-complete' || ev.data.type === 'aegis_google_connected')) {
       toast('Conta Google conectada e sincronizada!');
+      state.driveAuthExpired = false;
+      state.driveError = '';
+      state.driveItems = [];
+      state.driveFolderId = 'root';
+      state.driveBreadcrumbs = [{ id: 'root', name: 'Meu Drive' }];
       refreshStatusAndGoogle().then(function() {
-        if (state.activeModule === 'settings') renderModuleContent();
+        loadDriveFolder('root');
+        if (state.activeModule === 'settings' && !isUserEditingIn('module-body')) renderModuleContent();
       });
     }
   });
@@ -1990,20 +2019,22 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     updateCoreBackdropClass();
     renderModuleContent();
 
-    if (id === 'orchestrator') refreshUsage().then(renderModuleContent);
+    if (id === 'orchestrator') refreshUsage().then(function() { if (state.activeModule === 'orchestrator') renderModuleContent(); });
     if (id === 'terminal' && !state.filesList.length) loadLocalFiles('');
     if (id === 'web') loadCredentials();
     if (id === 'memory') loadMemory();
     if (id === 'devices') {
-      loadMeshStatus();
-      if (!IS_ANDROID_BRIDGE) loadAdbDevices();
+      loadMeshStatus(true);
+      if (!IS_ANDROID_BRIDGE) loadAdbDevices(true);
     }
     if (id === 'settings') {
       refreshStatusAndGoogle().then(function() {
-        if (state.googleSync && state.googleSync.connected && !state.driveItems.length) {
-          loadDriveFolder('root');
+        if (state.googleSync && state.googleSync.connected && !IS_ANDROID_BRIDGE) {
+          loadDriveFolder(state.driveFolderId || 'root');
         }
-        renderModuleContent();
+        if (state.activeModule === 'settings' && !isUserEditingIn('module-body')) {
+          renderModuleContent();
+        }
       });
     }
   };
@@ -2444,7 +2475,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     } catch (e) { toast(e.message); }
   };
 
-  // ===== Module Renderers =====
+  // ===== Module Renderers & Global Tab Helpers =====
   function renderModuleContent() {
     var body = document.getElementById('module-body');
     var id = state.activeModule;
@@ -2456,6 +2487,54 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     else if (id === 'memory') renderMemoryModule(body);
     else if (id === 'settings') renderSettingsModule(body);
   }
+  window.renderModuleContent = renderModuleContent;
+
+  window.setSettingsTab = function(tab) {
+    state.settingsTab = tab === 'system' ? 'system' : 'google';
+    if (state.activeModule === 'settings') renderModuleContent();
+  };
+
+  window.openSettingsSystemTab = function() {
+    state.settingsTab = 'system';
+    openModule('settings');
+    closeAllPopovers();
+  };
+
+  window.setWorkspaceSubTab = function(tab) {
+    state.workspaceSubTab = tab || 'drive';
+    if (state.workspaceSubTab === 'drive' && !state.driveItems.length && !state.driveLoading) {
+      loadDriveFolder(state.driveFolderId || 'root');
+    }
+    if (state.activeModule === 'settings') renderModuleContent();
+  };
+
+  window.refreshCurrentDriveFolder = function() {
+    loadDriveFolder(state.driveFolderId || 'root');
+  };
+
+  window.closeDriveFileView = function() {
+    state.driveOpenFile = null;
+    if (state.activeModule === 'settings') renderModuleContent();
+  };
+
+  window.closeLocalFileView = function() {
+    state.openFile = null;
+    if (state.activeModule === 'terminal') renderModuleContent();
+  };
+
+  window.refreshOrchestratorUsage = function() {
+    refreshUsage().then(function() {
+      if (state.activeModule === 'orchestrator') renderModuleContent();
+    });
+  };
+
+  window.stopAndroidServiceAndRefresh = function() {
+    if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.stopService) {
+      window.AegisAndroid.stopService();
+      loadMeshStatus(true);
+      updateDevicesDynamicZone();
+    }
+  };
 
   function renderCommandModule(body) {
     if (!state.messages.length) {
@@ -2529,7 +2608,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     html += '<div class="spatial-card" style="padding:16px;">'
       + '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">'
       + '<div style="font-size:13px;font-weight:700;color:#fff;">Política de Modelos Local</div>'
-      + '<button class="btn sm" onclick="refreshUsage().then(renderModuleContent)">' + ICONS.refresh + ' Atualizar</button>'
+      + '<button class="btn sm" onclick="refreshOrchestratorUsage()">' + ICONS.refresh + ' Atualizar</button>'
       + '</div><div class="grid-4">';
     for (var pi = 0; pi < policies.length; pi++) {
       var p = policies[pi];
@@ -2611,7 +2690,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     return '<span class="tag">' + esc(tr) + '</span>';
   }
 
-  function renderDevicesModule(body) {
+  function buildDevicesDynamicHtml() {
     var m = state.meshStatus;
     if (!m && IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.getMeshStatusJson) {
       try { m = JSON.parse(window.AegisAndroid.getMeshStatusJson() || '{}'); state.meshStatus = m; } catch (e) {}
@@ -2623,16 +2702,15 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     var autoPairLan = m && typeof m.autoPairLan === 'boolean' ? m.autoPairLan : true;
     var cloudOk = tr.cloudWs === 'online';
 
-    var html = '<div class="spatial-card" style="padding:16px;display:flex;flex-direction:column;gap:12px;">'
-      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
+    var html = '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
       + '<div><div style="font-size:14.5px;font-weight:700;color:#fff;">' + (IS_ANDROID_BRIDGE ? 'Conexão Automática com seu Computador' : 'Malha Automática Multi-Conexão') + '</div>'
-      + '<div style="font-size:11.5px;color:var(--muted);">' + (IS_ANDROID_BRIDGE ? 'Assim que o Aegis abre no celular e no PC no mesmo Wi-Fi, ambos se encontram e se conectam sozinhos.' : 'Descoberta e pareamento automáticos no Wi-Fi local (zero configuração) + Nuvem + ADB') + '</div></div>'
+      + '<div style="font-size:11.5px;color:var(--muted);">' + (IS_ANDROID_BRIDGE ? 'Assim que o Aegis abre no celular e no PC no mesmo Wi-Fi, ambos se encontram e se conectam sozinhos.' : 'Descoberta e pareamento automáticos no Wi-Fi local (UDP + ARP + TCP) + Nuvem + ADB') + '</div></div>'
       + '<div style="display:flex;gap:7px;flex-wrap:wrap;">'
       + '<button class="btn sm ' + (autoPairLan ? 'emerald' : '') + '" onclick="toggleAutoPairLan()">' + (autoPairLan ? 'Wi-Fi Auto: ON' : 'Wi-Fi Auto: OFF') + '</button>'
       + '<button class="btn sm primary" onclick="scanMeshAll()" ' + (state.meshScanning ? 'disabled' : '') + '>' + ICONS.refresh + (state.meshScanning ? ' Buscando...' : (IS_ANDROID_BRIDGE ? ' Buscar PC' : ' Escanear Malha')) + '</button>'
       + '</div></div>'
       + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
-      + '<span class="tag ' + (tr.lanDiscovery ? 'emerald' : 'amber') + '">Wi-Fi Auto · ' + (tr.lanDiscovery ? 'Procurando' : 'Standby') + '</span>'
+      + '<span class="tag ' + (tr.lanDiscovery ? 'emerald' : 'amber') + '">Wi-Fi Auto · ' + (tr.lanDiscovery ? 'Ativo' : 'Standby') + '</span>'
       + '<span class="tag ' + (tr.lanP2p ? 'emerald' : 'amber') + '">P2P Direto · ' + (autoPairLan ? 'Zero-Config' : 'Chave Manual') + '</span>'
       + '<span class="tag ' + (cloudOk ? 'cyan' : 'amber') + '">Nuvem WS · ' + esc(tr.cloudWs || 'standby') + '</span>'
       + (!IS_ANDROID_BRIDGE ? '<span class="tag amber">ADB · ' + esc(tr.adbCount || state.adbDevices.length) + '</span>' : '')
@@ -2642,7 +2720,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     if (!peers.length) {
       html += '<div style="font-size:12px;color:var(--muted);padding:14px;border-radius:12px;background:rgba(56,189,248,0.06);border:1px dashed rgba(56,189,248,0.28);line-height:1.55;">'
         + '<strong style="color:#e0f2fe;">Aguardando ' + (IS_ANDROID_BRIDGE ? 'seu computador' : 'outros dispositivos Aegis') + ' na rede Wi-Fi...</strong><br/>'
-        + 'Basta abrir o aplicativo Aegis no ' + (IS_ANDROID_BRIDGE ? 'PC (Linux ou Windows)' : 'celular Android ou outro PC') + ' conectado ao mesmo roteador Wi-Fi. A descoberta e a troca segura de chaves acontecem automaticamente em até 3 segundos.'
+        + 'Abra o Aegis nos dois aparelhos no mesmo Wi-Fi e toque em <strong>' + (IS_ANDROID_BRIDGE ? 'Buscar PC' : 'Escanear Malha') + '</strong>, ou digite o IP exibido no outro aparelho abaixo.'
         + '</div>';
     } else {
       for (var pi = 0; pi < peers.length; pi++) {
@@ -2670,29 +2748,87 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
     }
 
-    html += '<div style="padding:10px 12px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
-      + '<input id="mesh-direct-ip" class="inp mono" style="flex:1;min-width:170px;" placeholder="' + (IS_ANDROID_BRIDGE ? 'IP do PC no Wi-Fi (ex: 192.168.1.10)' : 'IP do Android no Wi-Fi (ex: 192.168.1.45)') + '" />'
-      + '<button class="btn sm cyan" onclick="connectMeshByIp()">Conectar por IP</button>'
-      + '</div>';
-
-    html += '<div style="padding:12px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);display:flex;flex-direction:column;gap:8px;">'
-      + '<div style="font-size:12px;font-weight:700;color:#fff;">Área de Transferência Instantânea (PC ↔ Android)</div>'
-      + '<div style="display:flex;gap:6px;">'
-      + '<input id="mesh-clip-inp" class="inp" placeholder="Enviar texto ou link direto para o outro aparelho..." />'
-      + '<button class="btn sm primary" onclick="sendMeshClipboard()">Enviar</button>'
-      + '</div>';
     if (m && m.recentClipboard && m.recentClipboard.text) {
       html += '<div style="font-size:11px;color:var(--emerald);display:flex;align-items:center;justify-content:space-between;gap:8px;background:rgba(16,185,129,0.08);padding:7px 9px;border-radius:9px;">'
-        + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">De ' + esc(m.recentClipboard.fromName || 'Peer') + ': ' + esc(String(m.recentClipboard.text).slice(0, 70)) + '</span>'
+        + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Recebido de ' + esc(m.recentClipboard.fromName || 'Peer') + ': ' + esc(String(m.recentClipboard.text).slice(0, 70)) + '</span>'
         + '<button class="btn sm" onclick="copyMeshClipboard()">Copiar</button>'
         + '</div>';
     }
-    html += '</div>';
 
     if (state.meshOutput) {
       html += '<pre class="mono" style="font-size:11.5px;background:rgba(0,0,0,0.45);padding:12px;border-radius:12px;max-height:220px;overflow:auto;color:var(--cyan);">' + esc(state.meshOutput) + '</pre>';
     }
-    html += '</div>';
+    return html;
+  }
+
+  function buildAdbDynamicHtml() {
+    var html = '';
+    if (!state.adbDevices.length) {
+      html += '<div style="font-size:12px;color:var(--muted);padding:10px;border-radius:12px;background:rgba(255,255,255,0.03);">Nenhum dispositivo Android ADB detectado. Você pode usar a Malha Wi-Fi/LAN ou Nuvem acima sem cabo!</div>';
+    } else {
+      for (var i = 0; i < state.adbDevices.length; i++) {
+        var d = state.adbDevices[i];
+        html += '<div class="spatial-card" style="padding:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
+          + '<div><div class="mono" style="font-size:13px;font-weight:700;color:#fff;">' + esc(d.serial) + '</div>'
+          + '<div style="font-size:11px;color:var(--emerald);">' + esc(d.model || d.state || 'device') + '</div></div>'
+          + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
+          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'shell\\', { command: \\'dumpsys battery | head -n 12\\' })">Bateria</button>'
+          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'shell\\', { command: \\'ls -la /sdcard\\' })">/sdcard</button>'
+          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'keyevent\\', { keycode: 3 })">HOME</button>'
+          + '</div></div>';
+      }
+    }
+    if (state.adbOutput) {
+      html += '<pre class="mono" style="font-size:11.5px;background:rgba(0,0,0,0.45);padding:12px;border-radius:12px;max-height:220px;overflow:auto;color:var(--amber-soft);">' + esc(state.adbOutput) + '</pre>';
+    }
+    return html;
+  }
+
+  function updateDevicesDynamicZone() {
+    if (state.activeModule !== 'devices') return;
+    var zone = document.getElementById('mesh-dynamic-zone');
+    if (!zone) {
+      if (!isUserEditingIn('module-body')) renderModuleContent();
+      return;
+    }
+    var dynHtml = buildDevicesDynamicHtml();
+    if (dynHtml !== state.lastDevicesSig) {
+      state.lastDevicesSig = dynHtml;
+      zone.innerHTML = dynHtml;
+    }
+    var adbZone = document.getElementById('adb-dynamic-zone');
+    if (adbZone) {
+      var adbHtml = buildAdbDynamicHtml();
+      if (adbZone.getAttribute('data-sig') !== adbHtml) {
+        adbZone.setAttribute('data-sig', adbHtml);
+        adbZone.innerHTML = adbHtml;
+      }
+    }
+  }
+
+  function renderDevicesModule(body) {
+    var m = state.meshStatus;
+    if (!m && IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.getMeshStatusJson) {
+      try { m = JSON.parse(window.AegisAndroid.getMeshStatusJson() || '{}'); state.meshStatus = m; } catch (e) {}
+    }
+    var secSource = (m && m.meshSecretSource) || 'none';
+    var autoPairLan = m && typeof m.autoPairLan === 'boolean' ? m.autoPairLan : true;
+    var dynHtml = buildDevicesDynamicHtml();
+    state.lastDevicesSig = dynHtml;
+
+    var html = '<div class="spatial-card" style="padding:16px;display:flex;flex-direction:column;gap:12px;">'
+      + '<div id="mesh-dynamic-zone" style="display:flex;flex-direction:column;gap:12px;">' + dynHtml + '</div>'
+      + '<div style="padding:10px 12px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
+      + '<input id="mesh-direct-ip" class="inp mono" style="flex:1;min-width:170px;" placeholder="' + (IS_ANDROID_BRIDGE ? 'IP do PC no Wi-Fi (ex: 192.168.1.10)' : 'IP do Android no Wi-Fi (ex: 192.168.1.45)') + '" />'
+      + '<button class="btn sm cyan" onclick="connectMeshByIp()">Conectar por IP</button>'
+      + '</div>'
+      + '<div style="padding:12px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);display:flex;flex-direction:column;gap:8px;">'
+      + '<div style="font-size:12px;font-weight:700;color:#fff;">Área de Transferência Instantânea (PC ↔ Android)</div>'
+      + '<div style="display:flex;gap:6px;">'
+      + '<input id="mesh-clip-inp" class="inp" placeholder="Enviar texto ou link direto para o outro aparelho..." />'
+      + '<button class="btn sm primary" onclick="sendMeshClipboard()">Enviar</button>'
+      + '</div></div>'
+      + '</div>';
 
     if (IS_ANDROID_BRIDGE) {
       var stJson = {};
@@ -2717,7 +2853,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         + '</div>'
         + '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
         + '<button class="btn sm primary" onclick="androidStartBridge()">Conectar Nuvem 24/7</button>'
-        + '<button class="btn sm danger" onclick="window.AegisAndroid.stopService(); renderModuleContent();">Parar Serviço</button>'
+        + '<button class="btn sm danger" onclick="stopAndroidServiceAndRefresh()">Parar Serviço</button>'
         + '</div>'
         + '<div style="display:flex;gap:6px;align-items:center;">'
         + '<input id="mesh-key-inp" type="password" class="inp" placeholder="Chave manual opcional (substitui auto-pareamento)..." />'
@@ -2751,57 +2887,41 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       + '<div><div style="font-size:14px;font-weight:700;color:#fff;">Ponte ADB para Android (USB + Wireless mDNS)</div>'
       + '<div style="font-size:11.5px;color:var(--muted);">Complemento de baixo nível para celulares Android via cabo USB ou Depuração Sem Fio</div></div>'
       + '<button class="btn sm" onclick="loadAdbDevices()">' + ICONS.refresh + ' Escanear ADB</button>'
+      + '</div>'
+      + '<div id="adb-dynamic-zone" style="display:flex;flex-direction:column;gap:10px;">' + buildAdbDynamicHtml() + '</div>'
       + '</div>';
-
-    if (!state.adbDevices.length) {
-      html += '<div style="font-size:12px;color:var(--muted);padding:10px;border-radius:12px;background:rgba(255,255,255,0.03);">Nenhum dispositivo Android ADB detectado. Você pode usar a Malha Wi-Fi/LAN ou Nuvem acima sem cabo!</div>';
-    } else {
-      for (var i = 0; i < state.adbDevices.length; i++) {
-        var d = state.adbDevices[i];
-        html += '<div class="spatial-card" style="padding:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
-          + '<div><div class="mono" style="font-size:13px;font-weight:700;color:#fff;">' + esc(d.serial) + '</div>'
-          + '<div style="font-size:11px;color:var(--emerald);">' + esc(d.model || d.state || 'device') + '</div></div>'
-          + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
-          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'shell\\', { command: \\'dumpsys battery | head -n 12\\' })">Bateria</button>'
-          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'shell\\', { command: \\'ls -la /sdcard\\' })">/sdcard</button>'
-          + '<button class="btn sm" onclick="runAdbCmd(\\'' + esc(d.serial) + '\\', \\'keyevent\\', { keycode: 3 })">HOME</button>'
-          + '</div></div>';
-      }
-    }
-    if (state.adbOutput) {
-      html += '<pre class="mono" style="font-size:11.5px;background:rgba(0,0,0,0.45);padding:12px;border-radius:12px;max-height:220px;overflow:auto;color:var(--amber-soft);">' + esc(state.adbOutput) + '</pre>';
-    }
-    html += '</div>';
     body.innerHTML = html;
   }
 
-  window.loadMeshStatus = async function() {
+  window.loadMeshStatus = async function(silent) {
     try {
       if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.getMeshStatusJson) {
         state.meshStatus = JSON.parse(window.AegisAndroid.getMeshStatusJson() || '{}');
       } else if (!IS_ANDROID_BRIDGE) {
         state.meshStatus = await api('/mesh/status');
       }
-      if (state.activeModule === 'devices') renderModuleContent();
+      if (state.activeModule === 'devices') {
+        updateDevicesDynamicZone();
+      }
     } catch (e) {}
   };
 
   window.scanMeshAll = async function() {
     state.meshScanning = true;
-    if (state.activeModule === 'devices') renderModuleContent();
+    updateDevicesDynamicZone();
     try {
       if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.scanLanMesh) {
         state.meshStatus = JSON.parse(window.AegisAndroid.scanLanMesh() || '{}');
       } else if (!IS_ANDROID_BRIDGE) {
         state.meshStatus = await api('/mesh/scan', { method: 'POST', body: {} });
-        await loadAdbDevices();
+        await loadAdbDevices(true);
       }
       toast('Malha escaneada: ' + ((state.meshStatus && state.meshStatus.peers) ? state.meshStatus.peers.length : 0) + ' dispositivo(s) encontrado(s).');
     } catch (e) {
       toast('Erro ao escanear malha: ' + e.message);
     } finally {
       state.meshScanning = false;
-      if (state.activeModule === 'devices') renderModuleContent();
+      updateDevicesDynamicZone();
     }
   };
 
@@ -2896,19 +3016,19 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     } catch (e) { toast('Falha: ' + e.message); }
   };
 
-  window.loadAdbDevices = async function() {
+  window.loadAdbDevices = async function(silent) {
     try {
       var data = await api('/android/devices');
       state.adbDevices = data.devices || [];
-      if (state.activeModule === 'devices') renderModuleContent();
-    } catch (e) { toast(e.message); }
+      if (state.activeModule === 'devices') updateDevicesDynamicZone();
+    } catch (e) { if (!silent) toast(e.message); }
   };
 
   window.runAdbCmd = async function(serial, commandType, payload) {
     try {
       var res = await api('/android/exec', { method: 'POST', body: { serial: serial, commandType: commandType, payload: payload } });
       state.adbOutput = JSON.stringify(res, null, 2);
-      renderModuleContent();
+      updateDevicesDynamicZone();
     } catch (e) { toast(e.message); }
   };
 
@@ -2945,7 +3065,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       var f = state.openFile;
       html += '<div style="display:flex;align-items:center;justify-content:space-between;">'
         + '<span style="font-size:12px;font-weight:700;color:var(--cyan-soft);">' + esc(f.name) + '</span>'
-        + '<button class="btn sm" onclick="state.openFile=null; renderModuleContent();">Voltar à lista</button></div>';
+        + '<button class="btn sm" onclick="closeLocalFileView()">Voltar à lista</button></div>';
       var mediaUrl = '/file/media?path=' + encodeURIComponent(f.path) + '&token=' + encodeURIComponent(state.token);
       if (f.kind === 'image') {
         html += '<img src="' + mediaUrl + '" style="max-width:100%;max-height:300px;border-radius:12px;object-fit:contain;background:#000;" />';
@@ -2966,8 +3086,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       for (var fi = 0; fi < state.filesList.length; fi++) {
         var entry = state.filesList[fi];
         var isDir = entry.type === 'directory';
-        html += '<button class="btn sm" style="justify-content:space-between;text-align:left;width:100%;" onclick="'
-          + (isDir ? 'loadLocalFiles(\\'' + esc(entry.fullPath).replace(/\\\\/g, '\\\\\\\\') + '\\')' : 'openLocalFile(\\'' + esc(entry.fullPath).replace(/\\\\/g, '\\\\\\\\') + '\\')') + '">'
+        html += '<button class="btn sm" style="justify-content:space-between;text-align:left;width:100%;" onclick="openLocalEntryByIndex(' + fi + ')">'
           + '<span style="display:flex;align-items:center;gap:7px;overflow:hidden;">' + (isDir ? ICONS.folder : ICONS.file) + '<span style="overflow:hidden;text-overflow:ellipsis;">' + esc(entry.name) + '</span></span>'
           + '<span class="mono" style="font-size:10px;color:var(--muted);">' + (isDir ? 'DIR' : fmtBytes(entry.sizeBytes)) + '</span>'
           + '</button>';
@@ -3004,6 +3123,13 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
   window.goParentDir = function() {
     loadLocalFiles(state.parentDir || '');
+  };
+
+  window.openLocalEntryByIndex = function(idx) {
+    var entry = state.filesList[idx];
+    if (!entry) return;
+    if (entry.type === 'directory') loadLocalFiles(entry.fullPath);
+    else openLocalFile(entry.fullPath);
   };
 
   window.openLocalFile = async function(fp) {
@@ -3163,23 +3289,27 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   function renderSettingsModule(body) {
     var html = '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">'
       + '<div class="tab-bar">'
-      + '<button class="tab-btn ' + (state.settingsTab === 'google' ? 'active' : '') + '" onclick="state.settingsTab=\\'google\\'; renderModuleContent();">' + ICONS.googleG + ' Google Workspace</button>'
-      + '<button class="tab-btn ' + (state.settingsTab === 'system' ? 'active' : '') + '" onclick="state.settingsTab=\\'system\\'; renderModuleContent();">' + (IS_ANDROID_BRIDGE ? (ICONS.fingerprint + ' Segurança & Biometria') : (ICONS.key + ' API Key & Ponte Nuvem')) + '</button>'
+      + '<button type="button" class="tab-btn ' + (state.settingsTab === 'google' ? 'active' : '') + '" onclick="setSettingsTab(\\'google\\')">' + ICONS.googleG + ' Google Workspace</button>'
+      + '<button type="button" class="tab-btn ' + (state.settingsTab === 'system' ? 'active' : '') + '" onclick="setSettingsTab(\\'system\\')">' + (IS_ANDROID_BRIDGE ? (ICONS.fingerprint + ' Segurança & Biometria') : (ICONS.key + ' API Key & Ponte Nuvem')) + '</button>'
       + '</div></div>';
 
     if (state.settingsTab === 'google') {
       var g = state.googleSync || {};
       var connected = Boolean(g.connected);
+      var authExpired = Boolean(g.authExpired || state.driveAuthExpired);
       var snap = g.snapshot || { drive: [], gmail: [], calendar: [], tasks: [] };
 
       html += '<div class="spatial-card" style="padding:16px;display:flex;flex-direction:column;gap:12px;">'
         + '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
         + '<div style="display:flex;align-items:center;gap:11px;">' + ICONS.googleG
         + '<div><div style="font-size:14px;font-weight:700;color:#fff;">' + (IS_ANDROID_BRIDGE ? 'Conexão Google no Android' : 'Conexão Google no App Local') + '</div>'
-        + '<div style="font-size:11.5px;color:var(--muted);">' + (connected ? ('Conectado como ' + esc(g.email || 'Google') + (g.lastSyncAt ? ' · Última sinc.: ' + new Date(g.lastSyncAt).toLocaleTimeString('pt-BR') : '')) : (IS_ANDROID_BRIDGE ? 'Autorize sua conta Google pelo Chrome seguro para sincronizar automaticamente com o PC e a Nuvem.' : 'Conecte sua conta Google para Drive, Gmail, Agenda e Tarefas diretamente pelo aplicativo local.')) + '</div></div></div>'
+        + '<div style="font-size:11.5px;color:var(--muted);">' + (connected ? (authExpired ? 'Sessão Google expirada — reconecte para ver pastas e arquivos' : ('Conectado como ' + esc(g.email || 'Google') + (g.lastSyncAt ? ' · Última sinc.: ' + new Date(g.lastSyncAt).toLocaleTimeString('pt-BR') : ''))) : (IS_ANDROID_BRIDGE ? 'Autorize sua conta Google pelo navegador Chrome ou puxe direto do PC via Wi-Fi.' : 'Conecte sua conta Google para Drive, Gmail, Agenda e Tarefas diretamente pelo aplicativo local.')) + '</div></div></div>'
         + '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
 
       if (connected) {
+        if (authExpired) {
+          html += '<button class="gsi-material-button" onclick="connectGoogleOneClick()">' + ICONS.googleG + '<span>Reconectar com Google</span></button>';
+        }
         html += (IS_ANDROID_BRIDGE
           ? '<button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web (Chrome)</button>'
           : '<button class="btn emerald sm" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar Agora</button><button class="btn cyan sm" onclick="pushGoogleToLanDevices()">Enviar p/ Android (Wi-Fi)</button>')
@@ -3192,6 +3322,15 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         }
       }
       html += '</div></div>';
+
+      if (IS_ANDROID_BRIDGE && !connected) {
+        html += '<details style="border-top:1px solid rgba(255,255,255,0.08);padding-top:10px;">'
+          + '<summary style="cursor:pointer;font-size:12px;color:var(--cyan-soft);font-weight:600;">Alternativa: colar token copiado do navegador</summary>'
+          + '<div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap;">'
+          + '<input id="and-manual-token" class="inp mono" style="flex:1;min-width:180px;" placeholder="ya29.a0..." />'
+          + '<button class="btn sm emerald" onclick="saveAndroidManualGoogleToken()">Conectar Token</button>'
+          + '</div></details>';
+      }
 
       if (!connected && !IS_ANDROID_BRIDGE) {
         html += '<div class="grid-2">'
@@ -3211,30 +3350,47 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       html += '</div>';
 
       if (connected && !IS_ANDROID_BRIDGE) {
+        if (authExpired || g.lastError || state.driveError) {
+          html += '<div class="spatial-card" style="padding:13px;border-color:rgba(251,113,133,0.4);background:rgba(251,113,133,0.08);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
+            + '<div style="font-size:12px;color:#fecdd3;line-height:1.45;"><strong>Atenção:</strong> ' + esc(state.driveError || g.lastError || 'Token Google expirado. Clique em Reconectar para listar suas pastas do Google Drive.') + '</div>'
+            + '<button class="btn sm primary" onclick="connectGoogleOneClick()">Reconectar Google</button>'
+            + '</div>';
+        }
+
         html += '<div class="tab-bar">'
-          + '<button class="tab-btn ' + (state.workspaceSubTab === 'drive' ? 'active' : '') + '" onclick="state.workspaceSubTab=\\'drive\\'; if(!state.driveItems.length) loadDriveFolder(\\'root\\'); renderModuleContent();">Drive (' + (g.counts ? g.counts.drive : 0) + ')</button>'
-          + '<button class="tab-btn ' + (state.workspaceSubTab === 'gmail' ? 'active' : '') + '" onclick="state.workspaceSubTab=\\'gmail\\'; renderModuleContent();">Gmail (' + (g.counts ? g.counts.gmail : 0) + ')</button>'
-          + '<button class="tab-btn ' + (state.workspaceSubTab === 'calendar' ? 'active' : '') + '" onclick="state.workspaceSubTab=\\'calendar\\'; renderModuleContent();">Agenda (' + (g.counts ? g.counts.calendar : 0) + ')</button>'
-          + '<button class="tab-btn ' + (state.workspaceSubTab === 'tasks' ? 'active' : '') + '" onclick="state.workspaceSubTab=\\'tasks\\'; renderModuleContent();">Tarefas (' + (g.counts ? g.counts.tasks : 0) + ')</button>'
+          + '<button type="button" class="tab-btn ' + (state.workspaceSubTab === 'drive' ? 'active' : '') + '" onclick="setWorkspaceSubTab(\\'drive\\')">Drive (' + (state.driveItems.length || (g.counts ? g.counts.drive : 0)) + ')</button>'
+          + '<button type="button" class="tab-btn ' + (state.workspaceSubTab === 'gmail' ? 'active' : '') + '" onclick="setWorkspaceSubTab(\\'gmail\\')">Gmail (' + (g.counts ? g.counts.gmail : 0) + ')</button>'
+          + '<button type="button" class="tab-btn ' + (state.workspaceSubTab === 'calendar' ? 'active' : '') + '" onclick="setWorkspaceSubTab(\\'calendar\\')">Agenda (' + (g.counts ? g.counts.calendar : 0) + ')</button>'
+          + '<button type="button" class="tab-btn ' + (state.workspaceSubTab === 'tasks' ? 'active' : '') + '" onclick="setWorkspaceSubTab(\\'tasks\\')">Tarefas (' + (g.counts ? g.counts.tasks : 0) + ')</button>'
           + '</div>';
 
         html += '<div class="spatial-card" style="padding:15px;">';
         if (state.workspaceSubTab === 'drive') {
           html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">'
-            + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
-          for (var bi = 0; bi < state.driveBreadcrumbs.length; bi++) {
+            + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
+            + '<button type="button" class="btn sm ' + (state.driveFolderId === 'root' && !state.driveSearch ? 'primary' : '') + '" onclick="loadDriveFolder(\\'root\\', 0)">Meu Drive</button>'
+            + '<button type="button" class="btn sm ' + (state.driveFolderId === 'folders' && !state.driveSearch ? 'primary' : '') + '" onclick="loadDriveFolder(\\'folders\\')">Todas as Pastas</button>'
+            + '<button type="button" class="btn sm ' + (state.driveFolderId === 'recent' && !state.driveSearch ? 'primary' : '') + '" onclick="loadDriveFolder(\\'recent\\')">Recentes</button>';
+          for (var bi = 1; bi < state.driveBreadcrumbs.length; bi++) {
             var bc = state.driveBreadcrumbs[bi];
-            html += '<button class="btn sm" onclick="loadDriveFolder(\\'' + esc(bc.id) + '\\', ' + bi + ')">' + esc(bc.name) + '</button>';
+            html += '<span style="color:var(--muted);">/</span><button type="button" class="btn sm" onclick="loadDriveFolder(\\'' + esc(bc.id) + '\\', ' + bi + ')">' + esc(bc.name) + '</button>';
           }
-          html += '</div><button class="btn sm" onclick="loadDriveFolder(state.driveFolderId)">' + ICONS.refresh + '</button></div>';
+          html += '</div>'
+            + '<div style="display:flex;gap:6px;align-items:center;">'
+            + '<form onsubmit="event.preventDefault(); searchDriveFiles(document.getElementById(\\'drive-search-inp\\').value);" style="display:flex;gap:5px;">'
+            + '<input id="drive-search-inp" class="inp" style="width:170px;padding:6px 9px;font-size:12px;" placeholder="Buscar pasta ou arquivo..." value="' + esc(state.driveSearch || '') + '" />'
+            + '<button type="submit" class="btn sm cyan">Buscar</button>'
+            + '</form>'
+            + '<button type="button" class="btn sm" onclick="refreshCurrentDriveFolder()" title="Atualizar pasta">' + ICONS.refresh + '</button>'
+            + '</div></div>';
 
           if (state.driveOpenFile) {
             var df = state.driveOpenFile;
             html += '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">'
               + '<span style="font-size:13px;font-weight:700;color:var(--cyan-soft);">' + esc(df.name) + '</span>'
               + '<div style="display:flex;gap:6px;">'
-              + '<button class="btn sm emerald" onclick="downloadDriveToLocal(\\'' + esc(df.id) + '\\', \\'' + esc(df.name) + '\\')">Baixar p/ Máquina</button>'
-              + '<button class="btn sm" onclick="state.driveOpenFile=null; renderModuleContent();">Voltar</button></div></div>';
+              + '<button class="btn sm emerald" onclick="downloadDriveToLocal(\\'' + esc(df.id) + '\\', \\'' + esc(df.name).replace(/\\x27/g, '') + '\\')">Baixar p/ Máquina</button>'
+              + '<button class="btn sm" onclick="closeDriveFileView()">Voltar</button></div></div>';
             if (df.editable) {
               html += '<textarea id="drive-editor" class="txt mono" style="height:240px;font-size:12px;">' + esc(df.content || '') + '</textarea>'
                 + '<button class="btn primary sm" style="margin-top:8px;" onclick="saveDriveFile()">Salvar no Google Drive</button>';
@@ -3242,17 +3398,18 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
               var dMedia = '/google/drive/media?id=' + encodeURIComponent(df.id) + '&token=' + encodeURIComponent(state.token);
               html += '<iframe src="' + dMedia + '" style="width:100%;height:300px;border:none;border-radius:12px;background:#fff;"></iframe>';
             }
+          } else if (state.driveLoading) {
+            html += '<div style="font-size:12px;color:var(--amber-soft);padding:14px;display:flex;align-items:center;gap:8px;">' + ICONS.loader + ' Carregando pastas e arquivos do Google Drive...</div>';
           } else {
-            var list = state.driveItems.length ? state.driveItems : (snap.drive || []);
+            var list = state.driveItems.length ? state.driveItems : (state.driveFolderId === 'root' && !state.driveSearch && !state.driveError ? (snap.drive || []) : []);
             if (!list.length) {
-              html += '<div style="font-size:12px;color:var(--muted);">Pasta vazia ou clique em atualizar.</div>';
+              html += '<div style="font-size:12px;color:var(--muted);padding:12px;">Nenhum item retornado nesta visualização. Experimente clicar em <strong>Todas as Pastas</strong>, <strong>Recentes</strong> ou <strong>Reconectar Google</strong> se sua sessão expirou.</div>';
             } else {
-              html += '<div style="display:flex;flex-direction:column;gap:6px;max-height:320px;overflow-y:auto;">';
+              html += '<div style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto;">';
               for (var di = 0; di < list.length; di++) {
                 var item = list[di];
                 var isF = item.mimeType === 'application/vnd.google-apps.folder';
-                html += '<button class="btn sm" style="justify-content:space-between;width:100%;text-align:left;" onclick="'
-                  + (isF ? 'openDriveFolder(\\'' + esc(item.id) + '\\', \\'' + esc(item.name) + '\\')' : 'openDriveFile(\\'' + esc(item.id) + '\\')') + '">'
+                html += '<button type="button" class="btn sm" style="justify-content:space-between;width:100%;text-align:left;" onclick="openDriveItemByIndex(' + di + ')">'
                   + '<span style="display:flex;align-items:center;gap:8px;overflow:hidden;">' + (isF ? ICONS.folder : ICONS.file) + '<span style="overflow:hidden;text-overflow:ellipsis;">' + esc(item.name) + '</span></span>'
                   + '<span style="font-size:10.5px;color:var(--muted);">' + (isF ? 'Pasta' : esc(String(item.mimeType || '').split('.').pop())) + '</span>'
                   + '</button>';
@@ -3367,15 +3524,84 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     } catch (e) { toast(e.message); }
   };
 
-  window.loadDriveFolder = async function(folderId, crumbIdx) {
+  window.saveAndroidManualGoogleToken = async function() {
+    if (!IS_ANDROID_BRIDGE || !window.AegisAndroid || !window.AegisAndroid.saveManualGoogleToken) return;
+    var inp = document.getElementById('and-manual-token');
+    var tok = inp ? inp.value.trim() : '';
+    if (!tok) { toast('Cole o token Google copiado do navegador.'); return; }
     try {
-      state.driveFolderId = folderId || 'root';
-      if (typeof crumbIdx === 'number') state.driveBreadcrumbs = state.driveBreadcrumbs.slice(0, crumbIdx + 1);
-      var data = await api('/google/drive/folder?folderId=' + encodeURIComponent(state.driveFolderId));
-      state.driveItems = data.files || [];
-      state.driveOpenFile = null;
-      if (state.activeModule === 'settings') renderModuleContent();
+      var res = JSON.parse(window.AegisAndroid.saveManualGoogleToken(tok, '') || '{}');
+      if (res && res.ok) {
+        if (inp) inp.value = '';
+        await refreshStatusAndGoogle();
+        renderModuleContent();
+        toast('Google conectado' + (res.email ? ': ' + res.email : '!'));
+      } else {
+        toast((res && res.error) || 'Token inválido.');
+      }
     } catch (e) { toast(e.message); }
+  };
+
+  window.loadDriveFolder = async function(folderId, crumbIdx, searchQuery) {
+    try {
+      state.driveLoading = true;
+      state.driveError = '';
+      state.driveFolderId = folderId || 'root';
+      state.driveSearch = typeof searchQuery === 'string' ? searchQuery.trim() : '';
+      if (state.driveFolderId === 'root' || state.driveFolderId === 'folders' || state.driveFolderId === 'recent') {
+        state.driveBreadcrumbs = [{ id: 'root', name: 'Meu Drive' }];
+      } else if (typeof crumbIdx === 'number') {
+        state.driveBreadcrumbs = state.driveBreadcrumbs.slice(0, crumbIdx + 1);
+      }
+      if (state.activeModule === 'settings' && state.settingsTab === 'google' && !isUserEditingIn('module-body')) {
+        renderModuleContent();
+      }
+      var qs = 'folderId=' + encodeURIComponent(state.driveFolderId);
+      if (state.driveSearch) qs += '&q=' + encodeURIComponent(state.driveSearch);
+      var data = await api('/google/drive/folder?' + qs);
+      state.driveLoading = false;
+      if (data && data.googleAuthExpired) {
+        state.driveAuthExpired = true;
+        state.driveError = data.error || 'Sessão Google expirada. Clique em Reconectar Google.';
+        state.driveItems = [];
+      } else if (data && data.ok === false && data.error) {
+        state.driveAuthExpired = false;
+        state.driveError = data.error;
+        state.driveItems = [];
+      } else {
+        state.driveAuthExpired = false;
+        state.driveError = '';
+        state.driveItems = Array.isArray(data.files) ? data.files : [];
+      }
+      state.driveOpenFile = null;
+      if (state.activeModule === 'settings' && state.settingsTab === 'google' && !isUserEditingIn('module-body')) {
+        renderModuleContent();
+      }
+    } catch (e) {
+      state.driveLoading = false;
+      state.driveError = e.message || 'Erro ao carregar pastas do Drive.';
+      toast(state.driveError);
+      if (state.activeModule === 'settings' && state.settingsTab === 'google' && !isUserEditingIn('module-body')) {
+        renderModuleContent();
+      }
+    }
+  };
+
+  window.searchDriveFiles = function(q) {
+    loadDriveFolder(state.driveFolderId || 'root', undefined, String(q || '').trim());
+  };
+
+  window.openDriveItemByIndex = function(idx) {
+    var g = state.googleSync || {};
+    var snap = g.snapshot || { drive: [] };
+    var list = state.driveItems.length ? state.driveItems : (snap.drive || []);
+    var item = list[idx];
+    if (!item) return;
+    if (item.mimeType === 'application/vnd.google-apps.folder') {
+      openDriveFolder(item.id, item.name);
+    } else {
+      openDriveFile(item.id);
+    }
   };
 
   window.openDriveFolder = function(id, name) {
@@ -3385,7 +3611,18 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
   window.openDriveFile = async function(id) {
     try {
-      state.driveOpenFile = await api('/google/drive/file?id=' + encodeURIComponent(id));
+      var res = await api('/google/drive/file?id=' + encodeURIComponent(id));
+      if (res && res.googleAuthExpired) {
+        state.driveAuthExpired = true;
+        state.driveError = res.error || 'Token Google expirado. Reconecte sua conta.';
+        renderModuleContent();
+        return;
+      }
+      if (res && res.ok === false && res.error) {
+        toast(res.error);
+        return;
+      }
+      state.driveOpenFile = res;
       renderModuleContent();
     } catch (e) { toast(e.message); }
   };
@@ -3647,9 +3884,9 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
       setInterval(function() {
         if (state.authenticated && state.activeModule === 'devices') {
-          loadMeshStatus();
+          loadMeshStatus(true);
         }
-      }, 3000);
+      }, 3500);
       return;
     }
 
@@ -3670,7 +3907,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       toast('Aguardando daemon local em 127.0.0.1:3847...');
     }
 
-    // Background polling loop (fast when jobs or devices module are active)
+    // Background polling loop (incremental DOM updates only — NEVER wipes inputs or active tabs)
     setInterval(function() {
       if (!state.authenticated || IS_ANDROID_BRIDGE) return;
       var hasRunning = state.jobs.some(function(j) { return j.status === 'running' || j.status === 'queued'; });
@@ -3678,9 +3915,9 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         refreshJobs();
       }
       if (state.activeModule === 'devices') {
-        loadMeshStatus();
+        loadMeshStatus(true);
       }
-    }, 3000);
+    }, 3500);
 
     setInterval(function() {
       if (!state.authenticated || IS_ANDROID_BRIDGE) return;

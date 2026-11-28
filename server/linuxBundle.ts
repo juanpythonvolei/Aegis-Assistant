@@ -600,17 +600,31 @@ function saveGoogleSyncCache(cache) {
 async function runFullGoogleWorkspaceSync(token, email) {
   const headers = { Authorization: 'Bearer ' + token };
   const nowIso = new Date().toISOString();
+  const fetchJsonWithStatus = async (url) => {
+    const r = await fetch(url, { headers });
+    const data = await r.json().catch(() => ({}));
+    return { status: r.status, ok: r.ok, data };
+  };
   const [driveR, gmailR, calR, tasksR] = await Promise.allSettled([
-    fetch('https://www.googleapis.com/drive/v3/files?pageSize=30&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime,size,webViewLink)&q=trashed%20%3D%20false', { headers }).then((r) => r.json()),
-    fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=12', { headers }).then((r) => r.json()),
-    fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=15&singleEvents=true&orderBy=startTime&timeMin=' + encodeURIComponent(nowIso), { headers }).then((r) => r.json()),
-    fetch('https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?maxResults=20&showCompleted=false', { headers }).then((r) => r.json()),
+    fetchJsonWithStatus('https://www.googleapis.com/drive/v3/files?pageSize=60&supportsAllDrives=true&includeItemsFromAllDrives=true&orderBy=folder,modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime,size,webViewLink)&q=trashed%20%3D%20false'),
+    fetchJsonWithStatus('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=12'),
+    fetchJsonWithStatus('https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=15&singleEvents=true&orderBy=startTime&timeMin=' + encodeURIComponent(nowIso)),
+    fetchJsonWithStatus('https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?maxResults=20&showCompleted=false'),
   ]);
 
-  const driveFiles = driveR.status === 'fulfilled' && Array.isArray(driveR.value?.files) ? driveR.value.files : [];
-  const gmailRaw = gmailR.status === 'fulfilled' && Array.isArray(gmailR.value?.messages) ? gmailR.value.messages : [];
-  const calEvents = calR.status === 'fulfilled' && Array.isArray(calR.value?.items) ? calR.value.items : [];
-  const taskItems = tasksR.status === 'fulfilled' && Array.isArray(tasksR.value?.items) ? tasksR.value.items : [];
+  const unpack = (settled) => (settled.status === 'fulfilled' ? settled.value : { status: 0, ok: false, data: { error: { message: settled.reason?.message || 'Erro de rede' } } });
+  const dRes = unpack(driveR);
+  const gRes = unpack(gmailR);
+  const cRes = unpack(calR);
+  const tRes = unpack(tasksR);
+
+  const authExpired = [dRes, gRes, cRes, tRes].some((x) => x.status === 401);
+  const firstErr = [dRes, gRes, cRes, tRes].find((x) => !x.ok && x.data?.error?.message)?.data?.error?.message || null;
+
+  const driveFiles = Array.isArray(dRes.data?.files) ? dRes.data.files : [];
+  const gmailRaw = Array.isArray(gRes.data?.messages) ? gRes.data.messages : [];
+  const calEvents = Array.isArray(cRes.data?.items) ? cRes.data.items : [];
+  const taskItems = Array.isArray(tRes.data?.items) ? tRes.data.items : [];
 
   // Hydrate top 6 Gmail subjects/snippets in parallel for local cache
   const gmailDetailed = await Promise.all(
@@ -631,6 +645,8 @@ async function runFullGoogleWorkspaceSync(token, email) {
     lastSyncAt: new Date().toISOString(),
     email: email || 'Google User',
     syncDir: GOOGLE_SYNC_DIR,
+    authExpired,
+    lastError: authExpired ? 'Sessão Google expirada (tokens OAuth expiram em 1h). Clique em Reconectar com Google.' : firstErr,
     drive: driveFiles,
     gmail: gmailDetailed,
     calendar: calEvents.map((e) => ({ id: e.id, summary: e.summary || '(Evento)', start: e.start?.dateTime || e.start?.date || '', end: e.end?.dateTime || e.end?.date || '' })),
@@ -1073,7 +1089,7 @@ const server = http.createServer(async (req, res) => {
       '    if (!r.ok) throw new Error(d.error || "Falha ao gravar token");',
       '    st.className = "ok";',
       '    st.textContent = "Google conectado (" + (d.email || email || "Conta Google") + ")! Retornando para a HUD 3D...";',
-      '    if (window.opener && !window.opener.closed) { try { window.opener.postMessage({ type: "aegis_google_connected", email: d.email || email }, "*"); } catch {} setTimeout(() => window.close(), 1100); }',
+      '    if (window.opener && !window.opener.closed) { try { window.opener.postMessage({ type: "aegis-google-oauth-complete", email: d.email || email }, "*"); } catch {} setTimeout(() => window.close(), 1100); }',
       '    else { setTimeout(() => { location.href = "/"; }, 1100); }',
       '  } catch (e) { st.className = "err"; st.textContent = "Erro: " + (e.message || e); }',
       '})();',
@@ -1368,6 +1384,8 @@ const server = http.createServer(async (req, res) => {
     const gCache = loadGoogleSyncCache();
     return sendJson(res, 200, {
       connected: Boolean(cloud.google?.token),
+      authExpired: Boolean(gCache.authExpired),
+      lastError: gCache.lastError || null,
       email: cloud.google?.email || gCache.email || null,
       lastSyncAt: gCache.lastSyncAt,
       syncDir: GOOGLE_SYNC_DIR,
@@ -1388,13 +1406,15 @@ const server = http.createServer(async (req, res) => {
     const bearerTok = /^Bearer\\s+(.+)$/i.test(authHeader) ? authHeader.replace(/^Bearer\\s+/i, '').trim() : '';
     const token = body.token || bearerTok || cloud.google?.token || '';
     const email = body.email || cloud.google?.email || 'Google User';
-    if (!token) return sendJson(res, 401, { error: 'Token Google ausente. Conecte sua conta Google primeiro.' });
+    if (!token) return sendJson(res, 200, { ok: false, googleAuthExpired: true, error: 'Token Google ausente. Conecte sua conta Google primeiro.' });
     cloud.google = { token, email, updatedAt: new Date().toISOString() };
     saveCloudConnections(cloud);
     try {
       const snap = await runFullGoogleWorkspaceSync(token, email);
       return sendJson(res, 200, {
-        ok: true,
+        ok: !snap.authExpired,
+        googleAuthExpired: Boolean(snap.authExpired),
+        error: snap.lastError || null,
         email,
         lastSyncAt: snap.lastSyncAt,
         syncDir: GOOGLE_SYNC_DIR,
@@ -1413,7 +1433,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/google/sync/download' && req.method === 'POST') {
     const cloud = loadCloudConnections();
-    if (!cloud.google?.token) return sendJson(res, 401, { error: 'Google não sincronizado.' });
+    if (!cloud.google?.token) return sendJson(res, 200, { ok: false, googleAuthExpired: true, error: 'Google não sincronizado.' });
     const { fileId, targetDir } = await readBody(req);
     if (!fileId) return sendJson(res, 400, { error: 'fileId obrigatório.' });
     const metaR = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?fields=id,name,mimeType', {
@@ -1491,35 +1511,68 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/google/drive/folder' && req.method === 'GET') {
     const cloud = loadCloudConnections();
-    if (!cloud.google?.token) return sendJson(res, 401, { error: 'Google não sincronizado.' });
+    if (!cloud.google?.token) {
+      return sendJson(res, 200, { ok: false, googleAuthExpired: true, files: [], error: 'Google não conectado.' });
+    }
     const folderId = reqUrl.searchParams.get('folderId') || 'root';
     const qParam = reqUrl.searchParams.get('q') || '';
-    const qStr = qParam.trim()
-      ? "trashed = false and name contains '" + qParam.trim().replace(/'/g, "\\\\'") + "'"
-      : "trashed = false and '" + folderId.replace(/'/g, "\\\\'") + "' in parents";
+    let qStr = '';
+    if (qParam.trim()) {
+      qStr = "trashed = false and name contains '" + qParam.trim().replace(/'/g, "\\\\'") + "'";
+    } else if (folderId === 'recent') {
+      qStr = 'trashed = false';
+    } else if (folderId === 'folders') {
+      qStr = "trashed = false and mimeType = 'application/vnd.google-apps.folder'";
+    } else {
+      qStr = "trashed = false and '" + folderId.replace(/'/g, "\\\\'") + "' in parents";
+    }
     const qs = new URLSearchParams({
-      pageSize: '60',
-      orderBy: 'folder,name',
+      pageSize: '100',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      orderBy: folderId === 'recent' ? 'modifiedTime desc' : 'folder,name',
       fields: 'files(id,name,mimeType,modifiedTime,size,webViewLink)',
       q: qStr,
     });
     const gr = await fetch('https://www.googleapis.com/drive/v3/files?' + qs.toString(), {
       headers: { Authorization: 'Bearer ' + cloud.google.token },
     });
-    const gd = await gr.json();
-    return sendJson(res, gr.status, { files: gd.files || [], error: gd.error?.message });
+    const gd = await gr.json().catch(() => ({}));
+    if (gr.status === 401) {
+      const gCache = loadGoogleSyncCache();
+      gCache.authExpired = true;
+      gCache.lastError = 'Token do Google expirado (expira após 1h). Clique em Reconectar com Google.';
+      saveGoogleSyncCache(gCache);
+      return sendJson(res, 200, {
+        ok: false,
+        googleAuthExpired: true,
+        files: [],
+        error: gCache.lastError,
+      });
+    }
+    if (!gr.ok) {
+      return sendJson(res, 200, {
+        ok: false,
+        files: [],
+        error: gd.error?.message || ('Erro Google Drive HTTP ' + gr.status),
+      });
+    }
+    return sendJson(res, 200, { ok: true, files: Array.isArray(gd.files) ? gd.files : [], error: null });
   }
 
   if (pathname === '/google/drive/file' && req.method === 'GET') {
     const cloud = loadCloudConnections();
-    if (!cloud.google?.token) return sendJson(res, 401, { error: 'Google não sincronizado.' });
+    if (!cloud.google?.token) return sendJson(res, 200, { ok: false, googleAuthExpired: true, error: 'Google não sincronizado.' });
     const fileId = reqUrl.searchParams.get('id') || '';
     if (!fileId) return sendJson(res, 400, { error: 'ID ausente.' });
-    const metaR = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?fields=id,name,mimeType,modifiedTime,size,webViewLink', {
+    const metaR = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,size,webViewLink', {
       headers: { Authorization: 'Bearer ' + cloud.google.token },
     });
-    const meta = await metaR.json();
-    if (!metaR.ok) return sendJson(res, metaR.status, { error: meta.error?.message || 'Erro ao abrir item.' });
+    const meta = await metaR.json().catch(() => ({}));
+    if (metaR.status === 401) {
+      return sendJson(res, 200, { ok: false, googleAuthExpired: true, error: 'Token do Google expirado. Reconecte sua conta Google.' });
+    }
+    if (!metaR.ok) return sendJson(res, 200, { ok: false, error: meta.error?.message || 'Erro ao abrir item.' });
     const mime = meta.mimeType || '';
     let kind = 'binary';
     let editable = false;
@@ -2808,6 +2861,7 @@ function startLanDiscovery() {
           capabilities: Array.isArray(data.capabilities) ? data.capabilities : [],
           lastSeen: Date.now(),
         });
+        recordLanPeerHint(data.deviceId, peerIp, Number(data.meshPort || LAN_MESH_PORT), data.name, data.platform);
         if (data.proto === 'aegis-mesh-probe') {
           const replyBuf = Buffer.from(buildLanBeaconPacket('aegis-mesh-v1'), 'utf-8');
           sock.send(replyBuf, 0, replyBuf.length, rinfo.port || LAN_DISCOVERY_PORT, peerIp);
@@ -3023,6 +3077,29 @@ async function connectLanPeerByIp(lanIp, meshPort = LAN_MESH_PORT) {
   };
 }
 
+async function getOsArpNeighborIps() {
+  const myIps = new Set(getLanIpv4Addresses());
+  const subnets = new Set(
+    Array.from(myIps).map((ip) => ip.split('.').slice(0, 3).join('.'))
+  );
+  const found = new Set();
+  try {
+    const cmd = IS_WIN ? 'arp -a' : 'ip neigh show 2>/dev/null || arp -an 2>/dev/null';
+    const out = await execNative(cmd, HOME);
+    const text = (out && out.stdout) ? String(out.stdout) : '';
+    const matches = text.match(/\\b(?:10|172|192)\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b/g) || [];
+    for (const ip of matches) {
+      if (myIps.has(ip) || !isPrivateLanIp(ip)) continue;
+      if (ip.endsWith('.1') || ip.endsWith('.255')) continue;
+      const prefix = ip.split('.').slice(0, 3).join('.');
+      if (subnets.size === 0 || subnets.has(prefix)) {
+        found.add(ip);
+      }
+    }
+  } catch {}
+  return Array.from(found).slice(0, 18);
+}
+
 async function probeKnownLanPeers() {
   const targets = new Map();
   const cfg = loadMeshConfig();
@@ -3052,8 +3129,16 @@ async function probeKnownLanPeers() {
       }
     }
   }
+  // Sweep OS ARP Wi-Fi neighbors so PC discovers Android even if UDP :38471 broadcast is blocked by firewall/router
+  const arpIps = await getOsArpNeighborIps();
+  for (const ip of arpIps) {
+    const key = ip + ':' + LAN_MESH_PORT;
+    if (!targets.has(key)) {
+      targets.set(key, { peerId: '', lanIp: ip, meshPort: LAN_MESH_PORT });
+    }
+  }
   await Promise.all(
-    Array.from(targets.values()).slice(0, 8).map((t) => ensureLanPeerHandshake(t.peerId, t.lanIp, t.meshPort, true).catch(() => ''))
+    Array.from(targets.values()).slice(0, 20).map((t) => ensureLanPeerHandshake(t.peerId, t.lanIp, t.meshPort, true).catch(() => ''))
   );
 }
 
@@ -3217,9 +3302,9 @@ function startLanMeshServer() {
   }
 }
 
-async function sendLanP2pCommand(lanIp, meshPort, commandType, payload = {}, targetPeerId = '') {
+async function sendLanP2pCommand(lanIp, meshPort, commandType, payload = {}, targetPeerId = '', allowRetry = true) {
   let sec = getEffectiveMeshSecret(targetPeerId);
-  if (!sec.secret && targetPeerId && isPrivateLanIp(lanIp)) {
+  if (!sec.secret && isPrivateLanIp(lanIp)) {
     const autoKey = await ensureLanPeerHandshake(targetPeerId, lanIp, meshPort || LAN_MESH_PORT);
     if (autoKey) sec = { secret: autoKey, source: 'auto_lan_pair' };
   }
@@ -3252,6 +3337,12 @@ async function sendLanP2pCommand(lanIp, meshPort, commandType, payload = {}, tar
       body: bodyStr,
       signal: controller.signal,
     });
+    if (resp.status === 401 && allowRetry && loadMeshConfig().autoPairLan !== false && isPrivateLanIp(lanIp)) {
+      const renewed = await ensureLanPeerHandshake(targetPeerId, lanIp, meshPort || LAN_MESH_PORT, true);
+      if (renewed) {
+        return sendLanP2pCommand(lanIp, meshPort, commandType, payload, targetPeerId, false);
+      }
+    }
     const data = await resp.json().catch(() => ({ ok: false, error: 'Resposta inválida do peer LAN.' }));
     return { ...data, transportUsed: 'lan_p2p' };
   } catch (err) {

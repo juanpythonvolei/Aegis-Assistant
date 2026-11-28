@@ -153,29 +153,55 @@ export default function App() {
   const [loggingIn, setLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [localBridgeReturnHref, setLocalBridgeReturnHref] = useState<string | null>(null);
+  const [localBridgeIntentHref, setLocalBridgeIntentHref] = useState<string | null>(null);
+  const [localBridgeTokenCopy, setLocalBridgeTokenCopy] = useState<string | null>(null);
+  const [copiedBridgeToken, setCopiedBridgeToken] = useState(false);
 
   useEffect(() => {
     let active = true;
     void (async () => {
-      const redirectRes = await consumeGoogleRedirectResult();
-      if (!active || !redirectRes?.accessToken) return;
-      setGoogleUser(redirectRes.user);
-      setAccessToken(redirectRes.accessToken);
       try {
-        const storedReturn = sessionStorage.getItem('aegis_local_google_return_to');
-        if (storedReturn) {
-          sessionStorage.removeItem('aegis_local_google_return_to');
-          const hash = new URLSearchParams();
-          hash.set('access_token', redirectRes.accessToken);
-          if (redirectRes.user.email || redirectRes.user.displayName) {
-            hash.set('email', redirectRes.user.email || redirectRes.user.displayName || '');
+        const redirectRes = await consumeGoogleRedirectResult();
+        if (!active) return;
+        const attempted = sessionStorage.getItem('aegis_local_google_redirect_attempted');
+        if (redirectRes?.accessToken) {
+          sessionStorage.removeItem('aegis_local_google_redirect_attempted');
+          setGoogleUser(redirectRes.user);
+          setAccessToken(redirectRes.accessToken);
+          setLocalBridgeTokenCopy(redirectRes.accessToken);
+          const storedReturn = sessionStorage.getItem('aegis_local_google_return_to');
+          if (storedReturn) {
+            sessionStorage.removeItem('aegis_local_google_return_to');
+            const params = new URLSearchParams();
+            params.set('access_token', redirectRes.accessToken);
+            if (redirectRes.user.email || redirectRes.user.displayName) {
+              params.set('email', redirectRes.user.email || redirectRes.user.displayName || '');
+            }
+            const qs = params.toString();
+            const isAnd = /^aegis:\/\/oauth\/callback$/i.test(storedReturn);
+            const href = isAnd ? `${storedReturn}?${qs}` : `${storedReturn}#${qs}`;
+            const intentHref = isAnd
+              ? `intent://oauth/callback?${qs}#Intent;scheme=aegis;package=com.aegis.agent;end`
+              : null;
+            setLocalBridgeReturnHref(href);
+            setLocalBridgeIntentHref(intentHref);
+            window.location.href = intentHref || href;
           }
-          const href = `${storedReturn}#${hash.toString()}`;
-          setLocalBridgeReturnHref(href);
-          window.location.href = href;
+        } else if (attempted) {
+          sessionStorage.removeItem('aegis_local_google_redirect_attempted');
+          setAuthError(
+            'O navegador bloqueou o retorno por redirecionamento (restrição de cookies de terceiros). Toque no botão abaixo para autenticar via janela popup ou use "Puxar Google do PC (Wi-Fi)" no app Android.'
+          );
         }
-      } catch {
-        // ignore storage restrictions
+      } catch (err: unknown) {
+        try {
+          sessionStorage.removeItem('aegis_local_google_redirect_attempted');
+        } catch {
+          // ignore
+        }
+        if (active) {
+          setAuthError(err instanceof Error ? err.message : 'Falha ao finalizar autenticação Google.');
+        }
       }
     })();
     return () => {
@@ -876,23 +902,31 @@ export default function App() {
 
   if (isLocalGoogleConnectBridge) {
     const forwardTokenToLocal = (token: string, email?: string | null) => {
-      const hash = new URLSearchParams();
-      hash.set('access_token', token);
-      if (email) hash.set('email', email);
-      const href = `${safeLocalReturnTo}#${hash.toString()}`;
+      const params = new URLSearchParams();
+      params.set('access_token', token);
+      if (email) params.set('email', email);
+      const qs = params.toString();
+      const href = isAndroidDeepLinkReturn ? `${safeLocalReturnTo}?${qs}` : `${safeLocalReturnTo}#${qs}`;
+      const intentHref = isAndroidDeepLinkReturn
+        ? `intent://oauth/callback?${qs}#Intent;scheme=aegis;package=com.aegis.agent;end`
+        : null;
+      setLocalBridgeTokenCopy(token);
       setLocalBridgeReturnHref(href);
+      setLocalBridgeIntentHref(intentHref);
       try {
         sessionStorage.removeItem('aegis_local_google_return_to');
+        sessionStorage.removeItem('aegis_local_google_redirect_attempted');
       } catch {
         // ignore
       }
-      window.location.href = href;
+      window.location.href = intentHref || href;
     };
 
     const startRedirectFlow = async () => {
       setAuthError(null);
       try {
         sessionStorage.setItem('aegis_local_google_return_to', safeLocalReturnTo);
+        sessionStorage.setItem('aegis_local_google_redirect_attempted', '1');
       } catch {
         // ignore
       }
@@ -901,18 +935,20 @@ export default function App() {
 
     const handleLocalBridgeGoogleClick = async () => {
       setAuthError(null);
+      setLoggingIn(true);
       try {
-        if (isAndroidDeepLinkReturn) {
-          await startRedirectFlow();
-          return;
-        }
+        // Always try signInWithPopup first on BOTH Desktop and Android Chrome!
+        // Popup uses window.opener.postMessage and is immune to Chrome 115+ third-party storage partitioning
+        // (which causes signInWithRedirect to loop back with null getRedirectResult).
         const res = await googleSignIn();
         if (res.accessToken) {
+          setGoogleUser(res.user);
+          setAccessToken(res.accessToken);
           forwardTokenToLocal(res.accessToken, res.user.email || res.user.displayName);
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err || '');
-        if (/popup|blocked|closed|cancelled|operation-not-supported/i.test(msg)) {
+        if (/popup-blocked|operation-not-supported/i.test(msg)) {
           try {
             await startRedirectFlow();
             return;
@@ -925,12 +961,29 @@ export default function App() {
             return;
           }
         }
-        setAuthError(msg || 'Falha ao autenticar com Google.');
+        if (/popup-closed-by-user|cancelled-popup-request/i.test(msg)) {
+          setAuthError('Janela de login fechada antes de concluir. Toque novamente para autorizar.');
+        } else {
+          setAuthError(msg || 'Falha ao autenticar com Google.');
+        }
+      } finally {
+        setLoggingIn(false);
+      }
+    };
+
+    const handleCopyBridgeToken = async () => {
+      if (!localBridgeTokenCopy) return;
+      try {
+        await navigator.clipboard.writeText(localBridgeTokenCopy);
+        setCopiedBridgeToken(true);
+        setTimeout(() => setCopiedBridgeToken(false), 2500);
+      } catch {
+        // ignore
       }
     };
 
     return (
-      <div className="flex h-screen w-full items-center justify-center bg-[#05070B] p-6 text-slate-100">
+      <div className="flex min-h-screen w-full items-center justify-center bg-[#05070B] p-6 text-slate-100">
         <div className="w-full max-w-md rounded-2xl border border-amber-500/35 bg-[#0A0F1A] p-7 shadow-2xl space-y-5 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-amber-400/40 bg-amber-500/15 text-amber-300">
             <Cloud className="h-6 w-6" />
@@ -948,18 +1001,37 @@ export default function App() {
             </p>
           </div>
           {authError && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 leading-relaxed">
               {authError}
             </div>
           )}
           <div className="space-y-2.5">
             {localBridgeReturnHref && (
-              <a
-                href={localBridgeReturnHref}
-                className="block w-full rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors cursor-pointer"
-              >
-                Autenticado! Toque aqui para voltar ao {isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}
-              </a>
+              <>
+                <a
+                  href={localBridgeIntentHref || localBridgeReturnHref}
+                  className="block w-full rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors cursor-pointer"
+                >
+                  Autenticado! Toque aqui para abrir o {isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}
+                </a>
+                {localBridgeIntentHref && (
+                  <a
+                    href={localBridgeReturnHref}
+                    className="block w-full rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+                  >
+                    Link alternativo (aegis://oauth/callback)
+                  </a>
+                )}
+                {localBridgeTokenCopy && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyBridgeToken()}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs text-slate-300 hover:border-amber-500/40 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    {copiedBridgeToken ? 'Token copiado! Cole em Configurações → Google no app' : 'Copiar token (caso o navegador não reabra o app)'}
+                  </button>
+                )}
+              </>
             )}
             {accessToken && !localBridgeReturnHref && (
               <button
@@ -972,12 +1044,15 @@ export default function App() {
             )}
             <button
               type="button"
+              disabled={loggingIn}
               onClick={() => void handleLocalBridgeGoogleClick()}
-              className="gsi-material-button"
+              className="gsi-material-button disabled:opacity-60"
             >
               <div className="gsi-material-button-content-wrapper">
                 <span className="gsi-material-button-contents">
-                  Entrar com Google e Sincronizar {isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}
+                  {loggingIn
+                    ? 'Aguardando autorização Google...'
+                    : `Entrar com Google e Sincronizar ${isAndroidDeepLinkReturn ? 'Aegis Android' : 'Aegis Local'}`}
                 </span>
               </div>
             </button>
