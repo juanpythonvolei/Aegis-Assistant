@@ -1535,6 +1535,77 @@ async function startServer() {
     return res.json({ ok: true });
   });
 
+  app.post('/api/devices/chat', async (req: Request, res: Response) => {
+    try {
+      const devToken = extractDeviceToken(req);
+      const googleToken = extractBearerToken(req);
+      let device = devToken
+        ? memory.findPairedDeviceByTokenHash(deviceHub.hashDeviceToken(devToken))
+        : null;
+      let resolvedEmail = '';
+
+      if (!device && googleToken) {
+        try {
+          const uRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+            headers: { Authorization: `Bearer ${googleToken}` },
+          });
+          if (uRes.ok) {
+            const uData = (await uRes.json()) as { email?: string; name?: string };
+            resolvedEmail = String(uData.email || uData.name || '').trim();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!device && !resolvedEmail) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Pareie o Android com o Aegis Cloud (ou conecte o PC na mesma rede Wi-Fi / conta Google) para conversar via nuvem.',
+        });
+      }
+
+      if (device) {
+        memory.updateDeviceStatus(device.id, 'online');
+      }
+
+      const {
+        prompt,
+        modelPreference = 'auto',
+        callerDevice,
+        userEmail,
+      } = (req.body || {}) as {
+        prompt?: string;
+        modelPreference?: agent.ModelPreference;
+        callerDevice?: { name?: string; platform?: string; batteryPercent?: number; storageGranted?: boolean; lanIps?: string[] };
+        userEmail?: string;
+      };
+
+      if (!prompt || !prompt.trim()) {
+        return res.status(400).json({ ok: false, error: 'Prompt é obrigatório.' });
+      }
+
+      const callerNote = callerDevice?.name
+        ? `\n[Dispositivo de origem da mensagem: ${callerDevice.name} (${callerDevice.platform || 'android'})${device ? ` · ID: ${device.id}` : ''}${typeof callerDevice.batteryPercent === 'number' && callerDevice.batteryPercent >= 0 ? ` · Bateria: ${callerDevice.batteryPercent}%` : ''}${typeof callerDevice.storageGranted === 'boolean' ? ` · Acesso Arquivos: ${callerDevice.storageGranted ? 'SIM' : 'NÃO'}` : ''}]`
+        : '';
+
+      const result = await agent.runAssistantTurn({
+        prompt: `${prompt.trim()}${callerNote}`,
+        sessionId: device ? `device_${device.id}` : 'android_cloud',
+        mode: 'reactive',
+        modelPreference,
+        googleToken,
+        userEmail: userEmail || resolvedEmail || (device ? `${device.name}` : 'Operador Android'),
+      });
+
+      return res.json({ ok: true, transport: 'cloud_ai', ...result });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro ao processar chat do dispositivo.';
+      console.error('Device chat error:', err);
+      return res.status(500).json({ ok: false, error: message });
+    }
+  });
+
   // Downloadable Android Termux Agent & Kotlin Companion Scripts
   app.get('/api/devices/scripts/android-agent.mjs', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');

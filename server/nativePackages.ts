@@ -864,7 +864,7 @@ contextBridge.exposeInMainWorld('aegisNativeHost', {
   version: '${APP_VERSION}',
 });
 `,
-    'main.cjs': `const { app, BrowserWindow, Tray, Menu, nativeImage } = require('electron');
+    'main.cjs': `const { app, BrowserWindow, Tray, Menu, nativeImage, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -914,6 +914,27 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  // Always open Google OAuth & external links in the real OS system browser (Chrome/Firefox/Edge)
+  // so Google never blocks embedded Electron Chromium with disallowed_useragent or popup errors.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\\/\\//i.test(url) && !url.startsWith(LOCAL_HUD_URL)) {
+      shell.openExternal(url).catch(() => {});
+      return { action: 'deny' };
+    }
+    return { action: 'allow' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (
+      /^https?:\\/\\//i.test(url) &&
+      !url.startsWith(LOCAL_HUD_URL) &&
+      (url.includes('aegis_local_google_connect=1') || url.includes('accounts.google.com'))
+    ) {
+      event.preventDefault();
+      shell.openExternal(url).catch(() => {});
+    }
   });
 
   mainWindow.loadURL(ready ? LOCAL_HUD_URL : CLOUD_FALLBACK_URL);
@@ -2052,12 +2073,17 @@ dependencies {
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:enableOnBackInvokedCallback="true"
+        android:requestLegacyExternalStorage="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"
@@ -2820,10 +2846,27 @@ class MainActivity : AppCompatActivity() {
     private fun requestRuntimePermissions() {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            for (p in listOf(
+                Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            )) {
+                if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(p)
+                }
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -3142,13 +3185,21 @@ class MainActivity : AppCompatActivity() {
         fun openFilesPermission() {
             runOnUiThread {
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-                        val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                            data = Uri.parse("package:" + packageName)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        if (!Environment.isExternalStorageManager()) {
+                            val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                data = Uri.parse("package:" + packageName)
+                            }
+                            startActivity(i)
+                        } else {
+                            Toast.makeText(this@MainActivity, "Acesso total a arquivos ja concedido!", Toast.LENGTH_SHORT).show()
                         }
-                        startActivity(i)
                     } else {
-                        Toast.makeText(this@MainActivity, "Permissao de arquivos ja concedida!", Toast.LENGTH_SHORT).show()
+                        val perms = mutableListOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                            perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+                        ActivityCompat.requestPermissions(this@MainActivity, perms.toTypedArray(), 202)
                     }
                 } catch (_: Exception) {
                     try {
@@ -3348,6 +3399,105 @@ class MainActivity : AppCompatActivity() {
                 }.toString()
             }
         }
+
+        @JavascriptInterface
+        fun listLocalFilesJson(rawPath: String?): String {
+            return try {
+                AegisForegroundService.listLocalFiles(this@MainActivity, rawPath).toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao listar arquivos no Android")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun readLocalFileJson(rawPath: String?): String {
+            return try {
+                AegisForegroundService.readLocalFile(this@MainActivity, rawPath ?: "").toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao ler arquivo no Android")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun writeLocalFileJson(rawPath: String?, content: String?): String {
+            return try {
+                AegisForegroundService.writeLocalFile(this@MainActivity, rawPath ?: "", content ?: "").toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao salvar arquivo no Android")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun listInstalledAppsJson(query: String?): String {
+            return try {
+                AegisForegroundService.listInstalledApps(this@MainActivity, query, false).toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao listar apps instalados")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun execLocalShellAsync(reqId: String?, command: String?, cwd: String?) {
+            val safeId = (reqId ?: "sh_0").trim()
+            val cmd = (command ?: "").trim()
+            Thread {
+                val resJson = try {
+                    AegisForegroundService.executeLocalShell(this@MainActivity, cmd, cwd, 20).toString()
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("exitCode", 1)
+                        put("stdout", "")
+                        put("stderr", e.message ?: "Falha ao executar shell Android")
+                    }.toString()
+                }
+                runOnUiThread {
+                    webView.post {
+                        webView.evaluateJavascript(
+                            "window.__onAndroidShellResult && window.__onAndroidShellResult(" + JSONObject.quote(safeId) + ", " + JSONObject.quote(resJson) + ");",
+                            null
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun startChatPromptAsync(reqId: String?, prompt: String?, modelPreference: String?) {
+            val safeId = (reqId ?: "chat_0").trim()
+            val cleanPrompt = (prompt ?: "").trim()
+            val pref = (modelPreference ?: "auto").trim()
+            Thread {
+                val resJson = try {
+                    AegisForegroundService.sendChatPromptSync(this@MainActivity, cleanPrompt, pref).toString()
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "Falha ao processar chat no Android")
+                    }.toString()
+                }
+                runOnUiThread {
+                    webView.post {
+                        webView.evaluateJavascript(
+                            "window.__onAndroidChatResult && window.__onAndroidChatResult(" + JSONObject.quote(safeId) + ", " + JSONObject.quote(resJson) + ");",
+                            null
+                        )
+                    }
+                }
+            }.start()
+        }
     }
 }
 `
@@ -3366,6 +3516,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -3375,6 +3526,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.StatFs
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
@@ -3550,9 +3702,9 @@ class AegisForegroundService : Service() {
                     put("offeredKey", proposed)
                     put("proposedSecret", proposed)
                     put("capabilities", JSONArray(listOf(
-                        "ping", "telemetry", "list_files", "read_file", "list_apps",
-                        "open_app", "tap", "swipe", "keyevent", "notify", "clipboard_sync",
-                        "google_auth_sync", "google_auth_request"
+                        "ping", "telemetry", "shell", "list_files", "read_file", "write_file",
+                        "search_files", "list_apps", "open_app", "tap", "swipe", "keyevent",
+                        "ui_dump", "notify", "clipboard_sync", "google_auth_sync", "google_auth_request"
                     )))
                 }.toString()
                 val req = Request.Builder()
@@ -3605,8 +3757,9 @@ class AegisForegroundService : Service() {
                 put("meshPort", AegisConfig.LAN_MESH_PORT)
                 put("authMode", sec.second)
                 put("capabilities", JSONArray(listOf(
-                    "ping", "telemetry", "list_files", "read_file", "list_apps",
-                    "open_app", "tap", "swipe", "keyevent", "notify", "clipboard_sync"
+                    "ping", "telemetry", "shell", "list_files", "read_file", "write_file",
+                    "search_files", "list_apps", "open_app", "tap", "swipe", "keyevent",
+                    "ui_dump", "notify", "clipboard_sync"
                 )))
                 put("ts", System.currentTimeMillis())
             }.toString()
@@ -4002,53 +4155,85 @@ class AegisForegroundService : Service() {
                             output.put("lanIps", JSONArray(getLocalIpv4Addresses()))
                         }
                     }
-                    "list_files" -> {
-                        val target = payload.optString("path", Environment.getExternalStorageDirectory().absolutePath)
-                        val dir = File(target)
-                        val entries = JSONArray()
-                        dir.listFiles()?.sortedBy { it.name }?.take(150)?.forEach { f ->
-                            entries.put(JSONObject().apply {
-                                put("name", f.name)
-                                put("path", f.absolutePath)
-                                put("type", if (f.isDirectory) "directory" else "file")
-                                put("size", f.length())
-                            })
+                    "shell" -> {
+                        val cmd = payload.optString("command", payload.optString("cmd", "")).trim()
+                        val cwd = payload.optString("cwd", "").trim().ifBlank { null }
+                        if (cmd.isBlank()) {
+                            ok = false
+                            output.put("error", "Comando shell vazio.")
+                        } else {
+                            val shRes = executeLocalShell(ctx, cmd, cwd, 20)
+                            ok = shRes.optBoolean("ok", false)
+                            output.put("command", cmd)
+                            output.put("cwd", shRes.optString("cwd", ""))
+                            output.put("stdout", shRes.optString("stdout", ""))
+                            output.put("stderr", shRes.optString("stderr", ""))
+                            output.put("exitCode", shRes.optInt("exitCode", 0))
+                            if (!ok) output.put("error", shRes.optString("stderr", shRes.optString("error", "Falha no shell Android")))
                         }
-                        output.put("path", dir.absolutePath)
-                        output.put("entries", entries)
+                    }
+                    "list_files" -> {
+                        val target = payload.optString("path", "").trim().ifBlank { null }
+                        val res = listLocalFiles(ctx, target)
+                        ok = res.optBoolean("ok", true)
+                        output.put("path", res.optString("dir", Environment.getExternalStorageDirectory().absolutePath))
+                        output.put("parentDir", res.optString("parentDir", ""))
+                        output.put("storageGranted", res.optBoolean("storageGranted", false))
+                        output.put("entries", res.optJSONArray("entries") ?: JSONArray())
+                        if (res.has("hint")) output.put("hint", res.optString("hint", ""))
+                        if (!ok) output.put("error", res.optString("error", "Falha ao listar pasta"))
                     }
                     "read_file" -> {
                         val fp = payload.optString("path", "")
-                        val f = File(fp)
-                        if (!f.exists() || !f.isFile) {
-                            ok = false
-                            output.put("error", "Arquivo nao encontrado: " + fp)
+                        val res = readLocalFile(ctx, fp)
+                        ok = res.optBoolean("ok", false)
+                        if (!ok) {
+                            output.put("error", res.optString("error", "Arquivo nao encontrado: " + fp))
                         } else {
-                            output.put("path", f.absolutePath)
-                            output.put("content", f.readText().take(20_000))
+                            output.put("path", res.optString("path", fp))
+                            output.put("name", res.optString("name", ""))
+                            output.put("mimeType", res.optString("mimeType", "text/plain"))
+                            output.put("sizeBytes", res.optLong("sizeBytes", 0L))
+                            output.put("content", res.optString("content", ""))
                         }
+                    }
+                    "write_file" -> {
+                        val fp = payload.optString("path", "")
+                        val content = payload.optString("content", "")
+                        val res = writeLocalFile(ctx, fp, content)
+                        ok = res.optBoolean("ok", false)
+                        if (!ok) {
+                            output.put("error", res.optString("error", "Falha ao salvar arquivo: " + fp))
+                        } else {
+                            output.put("path", res.optString("path", fp))
+                            output.put("bytesWritten", res.optInt("bytesWritten", 0))
+                        }
+                    }
+                    "search_files" -> {
+                        val baseDir = payload.optString("path", "").trim().ifBlank { null }
+                        val pattern = payload.optString("pattern", payload.optString("query", "")).trim()
+                        val res = searchLocalFiles(ctx, baseDir, pattern)
+                        ok = res.optBoolean("ok", true)
+                        output.put("path", res.optString("path", ""))
+                        output.put("pattern", pattern)
+                        output.put("matches", res.optJSONArray("matches") ?: JSONArray())
                     }
                     "list_apps", "list_packages" -> {
-                        val arr = JSONArray()
-                        val pm = ctx.packageManager
-                        pm.getInstalledApplications(0).take(120).forEach { app ->
-                            arr.put(JSONObject().apply {
-                                put("package", app.packageName)
-                                put("label", pm.getApplicationLabel(app).toString())
-                            })
-                        }
-                        output.put("apps", arr)
+                        val q = payload.optString("query", "").trim().ifBlank { null }
+                        val incSys = payload.optBoolean("includeSystem", false)
+                        val res = listInstalledApps(ctx, q, incSys)
+                        output.put("apps", res.optJSONArray("apps") ?: JSONArray())
+                        output.put("totalCount", res.optInt("totalCount", 0))
                     }
                     "open_app" -> {
-                        val pkg = payload.optString("packageName", payload.optString("package", ""))
-                        val launch = ctx.packageManager.getLaunchIntentForPackage(pkg)
-                        if (launch != null) {
-                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            ctx.startActivity(launch)
-                            output.put("launched", pkg)
+                        val q = payload.optString("packageName", payload.optString("package", payload.optString("query", payload.optString("app", "")))).trim()
+                        val res = openAppSmart(ctx, q)
+                        ok = res.optBoolean("ok", false)
+                        if (ok) {
+                            output.put("launched", res.optString("launched", q))
+                            output.put("label", res.optString("label", q))
                         } else {
-                            ok = false
-                            output.put("error", "Pacote nao encontrado: " + pkg)
+                            output.put("error", res.optString("error", "Aplicativo nao encontrado: " + q))
                         }
                     }
                     "tap", "input_tap" -> {
@@ -4150,6 +4335,516 @@ class AegisForegroundService : Service() {
                 put("ok", ok)
                 put("output", output)
                 if (!ok) put("error", output.optString("error", "Falha"))
+            }
+        }
+
+        private val chatHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        private fun isStorageAccessGranted(ctx: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                true
+            }
+        }
+
+        private fun getDefaultReadableRoot(ctx: Context): File {
+            val ext = Environment.getExternalStorageDirectory()
+            if (ext != null && ext.exists() && ext.canRead() && (ext.listFiles() != null)) {
+                return ext
+            }
+            val appExt = ctx.getExternalFilesDir(null)
+            if (appExt != null && appExt.exists()) return appExt
+            return ctx.filesDir
+        }
+
+        fun executeLocalShell(ctx: Context, command: String, cwd: String? = null, timeoutSec: Int = 20): JSONObject {
+            val clean = command.trim()
+            if (clean.isBlank()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("exitCode", 1)
+                    put("stdout", "")
+                    put("stderr", "Comando vazio.")
+                }
+            }
+            val workDir = try {
+                if (!cwd.isNullOrBlank() && File(cwd).isDirectory) File(cwd)
+                else getDefaultReadableRoot(ctx)
+            } catch (_: Exception) {
+                ctx.filesDir
+            }
+            return try {
+                val pb = ProcessBuilder("/system/bin/sh", "-c", clean)
+                pb.directory(workDir)
+                val env = pb.environment()
+                env["HOME"] = workDir.absolutePath
+                env["TMPDIR"] = ctx.cacheDir.absolutePath
+                val proc = pb.start()
+                val outBuf = StringBuilder()
+                val errBuf = StringBuilder()
+                val tOut = Thread {
+                    try {
+                        proc.inputStream.bufferedReader().use { br ->
+                            val buf = CharArray(2048)
+                            var total = 0
+                            while (total < 32768) {
+                                val n = br.read(buf)
+                                if (n <= 0) break
+                                val take = minOf(n, 32768 - total)
+                                outBuf.append(buf, 0, take)
+                                total += take
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+                val tErr = Thread {
+                    try {
+                        proc.errorStream.bufferedReader().use { br ->
+                            val buf = CharArray(2048)
+                            var total = 0
+                            while (total < 16384) {
+                                val n = br.read(buf)
+                                if (n <= 0) break
+                                val take = minOf(n, 16384 - total)
+                                errBuf.append(buf, 0, take)
+                                total += take
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+                tOut.start()
+                tErr.start()
+                val finished = proc.waitFor(timeoutSec.toLong(), TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    tOut.join(400)
+                    tErr.join(400)
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("cwd", workDir.absolutePath)
+                        put("exitCode", 124)
+                        put("stdout", outBuf.toString())
+                        put("stderr", (errBuf.toString() + "\\nTempo limite excedido (" + timeoutSec + "s).").trim())
+                    }
+                }
+                tOut.join(800)
+                tErr.join(800)
+                val code = proc.exitValue()
+                JSONObject().apply {
+                    put("ok", code == 0)
+                    put("cwd", workDir.absolutePath)
+                    put("exitCode", code)
+                    put("stdout", outBuf.toString())
+                    put("stderr", errBuf.toString())
+                }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("cwd", workDir.absolutePath)
+                    put("exitCode", 1)
+                    put("stdout", "")
+                    put("stderr", e.message ?: "Erro ao executar /system/bin/sh")
+                }
+            }
+        }
+
+        fun listLocalFiles(ctx: Context, rawPath: String? = null): JSONObject {
+            val granted = isStorageAccessGranted(ctx)
+            val extRoot = Environment.getExternalStorageDirectory()
+            val target = when {
+                rawPath.isNullOrBlank() || rawPath == "~" || rawPath == "." -> getDefaultReadableRoot(ctx)
+                rawPath.startsWith("~/") -> File(extRoot, rawPath.removePrefix("~/"))
+                else -> File(rawPath)
+            }
+            val quickRoots = JSONArray().apply {
+                put(JSONObject().apply { put("label", "Armazenamento"); put("path", extRoot.absolutePath) })
+                put(JSONObject().apply { put("label", "Downloads"); put("path", File(extRoot, "Download").absolutePath) })
+                put(JSONObject().apply { put("label", "Documentos"); put("path", File(extRoot, "Documents").absolutePath) })
+                put(JSONObject().apply { put("label", "Camera"); put("path", File(extRoot, "DCIM").absolutePath) })
+                put(JSONObject().apply { put("label", "Pasta Aegis"); put("path", ctx.filesDir.absolutePath) })
+            }
+            if (!target.exists() || !target.isDirectory) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("dir", target.absolutePath)
+                    put("parentDir", target.parent ?: extRoot.absolutePath)
+                    put("storageGranted", granted)
+                    put("quickRoots", quickRoots)
+                    put("entries", JSONArray())
+                    put("error", "Diretorio nao encontrado ou inacessivel: " + target.absolutePath)
+                }
+            }
+            val rawList = try { target.listFiles() } catch (_: Exception) { null }
+            val entries = JSONArray()
+            if (rawList != null) {
+                rawList
+                    .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                    .take(200)
+                    .forEach { f ->
+                        entries.put(JSONObject().apply {
+                            put("name", f.name)
+                            put("fullPath", f.absolutePath)
+                            put("path", f.absolutePath)
+                            put("type", if (f.isDirectory) "directory" else "file")
+                            put("sizeBytes", if (f.isDirectory) 0L else f.length())
+                            put("size", if (f.isDirectory) 0L else f.length())
+                            put("modifiedAt", f.lastModified())
+                            put("readable", f.canRead())
+                        })
+                    }
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("dir", target.absolutePath)
+                put("parentDir", target.parent ?: target.absolutePath)
+                put("storageGranted", granted)
+                put("quickRoots", quickRoots)
+                put("entries", entries)
+                if (rawList == null && !granted) {
+                    put("hint", "Conceda Acesso Total aos Arquivos nas permissoes do Android para ler /sdcard e Downloads.")
+                }
+            }
+        }
+
+        private fun detectAndroidMime(name: String): String {
+            val low = name.lowercase()
+            return when {
+                low.endsWith(".png") -> "image/png"
+                low.endsWith(".jpg") || low.endsWith(".jpeg") -> "image/jpeg"
+                low.endsWith(".webp") -> "image/webp"
+                low.endsWith(".gif") -> "image/gif"
+                low.endsWith(".pdf") -> "application/pdf"
+                low.endsWith(".mp4") -> "video/mp4"
+                low.endsWith(".mp3") -> "audio/mpeg"
+                low.endsWith(".json") -> "application/json"
+                low.endsWith(".md") -> "text/markdown"
+                low.endsWith(".html") || low.endsWith(".htm") -> "text/html"
+                low.endsWith(".csv") -> "text/csv"
+                else -> "text/plain"
+            }
+        }
+
+        fun readLocalFile(ctx: Context, rawPath: String): JSONObject {
+            val f = File(rawPath.trim())
+            if (!f.exists() || !f.isFile) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Arquivo nao encontrado: " + rawPath)
+                }
+            }
+            if (!f.canRead()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Sem permissao para ler " + f.absolutePath + ". Ative Acesso Total aos Arquivos.")
+                }
+            }
+            val mime = detectAndroidMime(f.name)
+            val isImg = mime.startsWith("image/")
+            val kind = when {
+                isImg -> "image"
+                mime == "application/pdf" -> "pdf"
+                mime.startsWith("audio/") -> "audio"
+                mime.startsWith("video/") -> "video"
+                else -> "text"
+            }
+            return try {
+                val res = JSONObject().apply {
+                    put("ok", true)
+                    put("path", f.absolutePath)
+                    put("name", f.name)
+                    put("mimeType", mime)
+                    put("kind", kind)
+                    put("editable", kind == "text")
+                    put("sizeBytes", f.length())
+                }
+                if (kind == "text") {
+                    val bytes = f.inputStream().use { ins ->
+                        val maxBytes = 160_000
+                        val buf = ByteArray(minOf(f.length().toInt().coerceAtLeast(1), maxBytes))
+                        val read = ins.read(buf)
+                        if (read > 0) buf.copyOf(read) else ByteArray(0)
+                    }
+                    res.put("content", String(bytes, Charsets.UTF_8))
+                } else if (kind == "image" && f.length() <= 2_500_000L) {
+                    val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
+                    res.put("dataUrl", "data:" + mime + ";base64," + b64)
+                }
+                res
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Erro ao ler arquivo")
+                }
+            }
+        }
+
+        fun writeLocalFile(ctx: Context, rawPath: String, content: String): JSONObject {
+            val clean = rawPath.trim()
+            if (clean.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Caminho obrigatorio.") }
+            }
+            return try {
+                val f = if (clean.startsWith("/")) File(clean) else File(getDefaultReadableRoot(ctx), clean)
+                f.parentFile?.mkdirs()
+                val bytes = content.toByteArray(Charsets.UTF_8)
+                f.writeBytes(bytes)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("path", f.absolutePath)
+                    put("bytesWritten", bytes.size)
+                }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Sem permissao para gravar arquivo. Ative Acesso Total aos Arquivos.")
+                }
+            }
+        }
+
+        fun searchLocalFiles(ctx: Context, rawDir: String?, pattern: String): JSONObject {
+            val base = if (!rawDir.isNullOrBlank()) File(rawDir) else getDefaultReadableRoot(ctx)
+            val needle = pattern.trim().lowercase()
+            val matches = JSONArray()
+            if (needle.isBlank() || !base.exists()) {
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("path", base.absolutePath)
+                    put("matches", matches)
+                }
+            }
+            fun walkDir(dir: File, depth: Int) {
+                if (depth > 4 || matches.length() >= 60) return
+                val list = try { dir.listFiles() } catch (_: Exception) { null } ?: return
+                for (f in list) {
+                    if (matches.length() >= 60) break
+                    if (f.name.lowercase().contains(needle)) {
+                        matches.put(JSONObject().apply {
+                            put("name", f.name)
+                            put("path", f.absolutePath)
+                            put("type", if (f.isDirectory) "directory" else "file")
+                            put("sizeBytes", if (f.isDirectory) 0L else f.length())
+                        })
+                    }
+                    if (f.isDirectory && !f.name.startsWith(".") && f.name != "Android") {
+                        walkDir(f, depth + 1)
+                    }
+                }
+            }
+            walkDir(base, 0)
+            return JSONObject().apply {
+                put("ok", true)
+                put("path", base.absolutePath)
+                put("matches", matches)
+            }
+        }
+
+        fun listInstalledApps(ctx: Context, query: String? = null, includeSystem: Boolean = false): JSONObject {
+            val pm = ctx.packageManager
+            val q = (query ?: "").trim().lowercase()
+            val allApps = try { pm.getInstalledApplications(0) } catch (_: Exception) { emptyList() }
+            val filtered = allApps.map { app ->
+                val lbl = try { pm.getApplicationLabel(app).toString() } catch (_: Exception) { app.packageName }
+                val isSys = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val launchable = pm.getLaunchIntentForPackage(app.packageName) != null
+                Triple(app, lbl, Pair(isSys, launchable))
+            }.filter { (app, lbl, flags) ->
+                val matchesQuery = q.isBlank() || lbl.lowercase().contains(q) || app.packageName.lowercase().contains(q)
+                val passesSys = includeSystem || q.isNotBlank() || !flags.first || flags.second
+                matchesQuery && passesSys
+            }.sortedWith(compareBy<Triple<ApplicationInfo, String, Pair<Boolean, Boolean>>>({ it.third.first }, { it.second.lowercase() }))
+
+            val arr = JSONArray()
+            filtered.take(150).forEach { (app, lbl, flags) ->
+                arr.put(JSONObject().apply {
+                    put("package", app.packageName)
+                    put("label", lbl)
+                    put("isSystem", flags.first)
+                    put("launchable", flags.second)
+                })
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("totalCount", filtered.size)
+                put("apps", arr)
+            }
+        }
+
+        fun openAppSmart(ctx: Context, query: String): JSONObject {
+            val q = query.trim()
+            if (q.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Informe o nome ou pacote do app.") }
+            }
+            val pm = ctx.packageManager
+            val direct = pm.getLaunchIntentForPackage(q)
+            if (direct != null) {
+                direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(direct)
+                return JSONObject().apply { put("ok", true); put("launched", q); put("label", q) }
+            }
+            val ql = q.lowercase()
+            val apps = try { pm.getInstalledApplications(0) } catch (_: Exception) { emptyList() }
+            val match = apps.firstOrNull { app ->
+                val lbl = try { pm.getApplicationLabel(app).toString().lowercase() } catch (_: Exception) { "" }
+                pm.getLaunchIntentForPackage(app.packageName) != null &&
+                    (lbl == ql || lbl.contains(ql) || app.packageName.lowercase().contains(ql))
+            }
+            if (match != null) {
+                val launch = pm.getLaunchIntentForPackage(match.packageName)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(launch)
+                    val lbl = try { pm.getApplicationLabel(match).toString() } catch (_: Exception) { match.packageName }
+                    return JSONObject().apply { put("ok", true); put("launched", match.packageName); put("label", lbl) }
+                }
+            }
+            return JSONObject().apply { put("ok", false); put("error", "Aplicativo nao encontrado: " + q) }
+        }
+
+        fun sendChatPromptSync(ctx: Context, prompt: String, modelPreference: String = "auto"): JSONObject {
+            val cleanPrompt = prompt.trim()
+            if (cleanPrompt.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Mensagem vazia.") }
+            }
+
+            // Direct /shell <cmd> shortcut right from Android chat!
+            if (cleanPrompt.startsWith("/shell ", ignoreCase = true) || cleanPrompt.startsWith("!")) {
+                val cmd = if (cleanPrompt.startsWith("!")) cleanPrompt.substring(1).trim() else cleanPrompt.substring(7).trim()
+                val sh = executeLocalShell(ctx, cmd, null, 20)
+                val outTxt = (sh.optString("stdout", "") + (if (sh.optString("stderr", "").isNotBlank()) "\\n[stderr]\\n" + sh.optString("stderr", "") else "")).trim()
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("transport", "android_local_shell")
+                    put("reply", "Saida do shell Android (" + sh.optString("cwd", "/sdcard") + ", codigo " + sh.optInt("exitCode", 0) + "):\\n\\n" + (outTxt.ifBlank { "(sem saida)" }))
+                }
+            }
+
+            val battIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val lvl = battIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scl = battIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val battPct = if (lvl >= 0 && scl > 0) (lvl * 100) / scl else -1
+            val callerObj = JSONObject().apply {
+                put("id", if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx))
+                put("name", Build.MANUFACTURER + " " + Build.MODEL + " (Android)")
+                put("platform", "android")
+                put("batteryPercent", battPct)
+                put("storageGranted", isStorageAccessGranted(ctx))
+                put("lanIps", JSONArray(getLocalIpv4Addresses()))
+            }
+
+            val errors = mutableListOf<String>()
+
+            // Route 1: Connected Desktop PC over local Wi-Fi LAN Mesh (fastest & has full PC+Android control!)
+            val pcPeer = lanPeers.values.firstOrNull {
+                it.lanIp.isNotBlank() && (it.platform.equals("linux", true) || it.platform.equals("windows", true) || it.platform.equals("desktop", true))
+            }
+            if (pcPeer != null) {
+                try {
+                    val key = ensureLanPeerHandshake(ctx, pcPeer.id, pcPeer.lanIp, pcPeer.meshPort, forceRenew = false)
+                    if (key.isNotBlank()) {
+                        val payload = JSONObject().apply {
+                            put("prompt", cleanPrompt)
+                            put("modelPreference", modelPreference)
+                            put("callerDevice", callerObj)
+                        }
+                        val bodyStr = JSONObject().apply {
+                            put("fromDeviceId", if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx))
+                            put("fromName", Build.MANUFACTURER + " " + Build.MODEL + " (Android)")
+                            put("commandType", "chat_prompt")
+                            put("payload", payload)
+                            put("ts", System.currentTimeMillis())
+                        }.toString()
+                        val sig = hmacSha256Hex(key, bodyStr)
+                        val req = Request.Builder()
+                            .url("http://" + pcPeer.lanIp + ":" + pcPeer.meshPort + "/mesh/command")
+                            .header("X-Aegis-Mesh-Sig", sig)
+                            .header("X-Aegis-Peer-Id", if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx))
+                            .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .build()
+                        chatHttpClient.newCall(req).execute().use { resp ->
+                            val txt = resp.body?.string() ?: "{}"
+                            val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
+                            if (resp.isSuccessful && parsed.optBoolean("ok")) {
+                                val outObj = parsed.optJSONObject("output") ?: parsed
+                                outObj.put("ok", true)
+                                outObj.put("transport", "lan_pc:" + pcPeer.name)
+                                return outObj
+                            } else {
+                                errors.add("PC Wi-Fi (" + pcPeer.name + "): " + parsed.optString("error", "HTTP " + resp.code))
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors.add("PC Wi-Fi: " + (e.message ?: "falha"))
+                }
+            }
+
+            // Route 2: Aegis Cloud Server (/api/devices/chat)
+            val origin = AegisConfig.getServerOrigin(ctx)
+            val devTok = AegisConfig.getDeviceToken(ctx)
+            val gTok = AegisConfig.getGoogleAccessToken(ctx)
+            if (origin.isNotBlank() && (devTok.isNotBlank() || gTok.isNotBlank())) {
+                try {
+                    val reqBody = JSONObject().apply {
+                        put("prompt", cleanPrompt)
+                        put("modelPreference", modelPreference)
+                        put("callerDevice", callerObj)
+                        put("userEmail", AegisConfig.getGoogleEmail(ctx))
+                    }.toString()
+                    val rb = Request.Builder()
+                        .url(origin.trimEnd('/') + "/api/devices/chat")
+                        .post(reqBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    if (devTok.isNotBlank()) rb.header("X-Aegis-Device-Token", devTok)
+                    if (gTok.isNotBlank()) rb.header("Authorization", "Bearer " + gTok)
+                    chatHttpClient.newCall(rb.build()).execute().use { resp ->
+                        val txt = resp.body?.string() ?: "{}"
+                        val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
+                        if (resp.isSuccessful && parsed.optBoolean("ok")) {
+                            parsed.put("transport", "cloud_ai")
+                            return parsed
+                        } else {
+                            errors.add("Nuvem: " + parsed.optString("error", "HTTP " + resp.code))
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors.add("Nuvem: " + (e.message ?: "falha"))
+                }
+            }
+
+            // Route 3: Instant local Android response for common queries when both PC and Cloud are offline
+            val low = cleanPrompt.lowercase()
+            if (low.contains("dispositivo") || low.contains("conectad") || low.contains("bateria") || low.contains("status")) {
+                val peers = getMergedPeers()
+                val peerSummary = if (peers.isEmpty()) "Nenhum PC ou outro dispositivo conectado no Wi-Fi ainda."
+                else peers.joinToString("\\n") { "- " + it.first.name + " (" + it.first.platform + " · " + it.first.lanIp + ")" }
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("transport", "android_local")
+                    put("reply", "Status local do " + Build.MANUFACTURER + " " + Build.MODEL + ":\\n- Bateria: " + (if (battPct >= 0) battPct.toString() + "%" else "N/D") + "\\n- Acesso a arquivos: " + (if (isStorageAccessGranted(ctx)) "Concedido" else "Pendente (ative em Terminal/Arquivos)") + "\\n- Dispositivos na malha:\\n" + peerSummary + "\\n\\nPara conversas completas com IA Gemini, mantenha o Aegis aberto no PC (mesmo Wi-Fi) ou conecte sua conta Google / Aegis Cloud.")
+                }
+            }
+            if (low.contains("arquivo") || low.contains("pasta")) {
+                val files = listLocalFiles(ctx, null)
+                val arr = files.optJSONArray("entries") ?: JSONArray()
+                val names = mutableListOf<String>()
+                for (i in 0 until minOf(arr.length(), 20)) {
+                    val o = arr.getJSONObject(i)
+                    names.add((if (o.optString("type") == "directory") "[DIR] " else "- ") + o.optString("name"))
+                }
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("transport", "android_local")
+                    put("reply", "Arquivos locais em " + files.optString("dir") + ":\\n" + (if (names.isEmpty()) "(pasta vazia ou sem permissao de arquivos)" else names.joinToString("\\n")) + "\\n\\nDica: voce tambem pode rodar comandos diretos aqui digitando /shell ls -la /sdcard.")
+                }
+            }
+
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "Nao foi possivel alcancar a IA do PC nem do Aegis Cloud (" + (if (errors.isEmpty()) "conecte o PC no mesmo Wi-Fi ou faca login Google/Cloud" else errors.joinToString(" | ")) + "). Dica: comandos locais funcionam offline com /shell <comando>.")
             }
         }
 

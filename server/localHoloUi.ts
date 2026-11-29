@@ -864,9 +864,9 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     </div>
 
     <div id="quick-chips" class="quick-chips">
+      <button class="chip-btn" onclick="sendPrompt('Quais dispositivos estão conectados agora? Mostre status, sistema e o que você consegue ler neles')">Dispositivos Conectados</button>
       <button class="chip-btn" onclick="sendPrompt('Analise CPU, RAM, disco e processos mais pesados desta máquina e crie um resumo claro')">Saúde da Máquina</button>
       <button class="chip-btn" onclick="sendPrompt('Resuma meus e-mails recentes, compromissos da agenda e arquivos do Google Drive')">Resumo Google Workspace</button>
-      <button class="chip-btn" onclick="sendPrompt('Monte um plano detalhado em etapas para organizar meus projetos e otimizar minha rotina', true)">Tarefa em 2º Plano</button>
       <button class="chip-btn" onclick="openModule('settings')">Conectar Google</button>
     </div>
 
@@ -1778,6 +1778,52 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     window.open(origin, '_blank');
   };
 
+  var desktopGooglePollTimer = null;
+  function startDesktopGoogleAuthPoll() {
+    if (IS_ANDROID_BRIDGE) return;
+    if (desktopGooglePollTimer) {
+      clearInterval(desktopGooglePollTimer);
+      desktopGooglePollTimer = null;
+    }
+    var prevUpdatedAt = (state.googleSync && state.googleSync.lastSyncAt) || '';
+    var wasConnected = Boolean(state.googleSync && state.googleSync.connected && !state.googleSync.authExpired);
+    var attempts = 0;
+    desktopGooglePollTimer = setInterval(async function() {
+      attempts++;
+      if (attempts > 45) {
+        clearInterval(desktopGooglePollTimer);
+        desktopGooglePollTimer = null;
+        return;
+      }
+      try {
+        await refreshStatusAndGoogle();
+        var g = state.googleSync || {};
+        var isNowReady = Boolean(g.connected && !g.authExpired);
+        if (isNowReady && (!wasConnected || (g.lastSyncAt && g.lastSyncAt !== prevUpdatedAt))) {
+          clearInterval(desktopGooglePollTimer);
+          desktopGooglePollTimer = null;
+          state.driveAuthExpired = false;
+          state.driveError = '';
+          state.driveItems = [];
+          state.driveFolderId = 'root';
+          state.driveBreadcrumbs = [{ id: 'root', name: 'Meu Drive' }];
+          toast('Conta Google conectada: ' + (g.email || 'Workspace') + '!');
+          loadDriveFolder('root');
+          if (state.activeModule === 'settings' && !isUserEditingIn('module-body')) renderModuleContent();
+        }
+      } catch (e) {}
+    }, 2000);
+  }
+
+  async function openExternalDesktopUrl(url) {
+    try {
+      var opened = await api('/system/open-external', { method: 'POST', body: { url: url } });
+      if (opened && opened.ok) return true;
+    } catch (e) {}
+    var popup = window.open(url, '_blank', 'width=560,height=700');
+    return Boolean(popup);
+  }
+
   // ===== Google OAuth 1-Click & Direct Popup Flow =====
   window.connectGoogleOneClick = async function() {
     var origin = (state.cloudOrigin || DEFAULT_CLOUD_ORIGIN || '').replace(/\\/+$/, '');
@@ -1799,24 +1845,21 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
     }
     try {
-      toast('Verificando servidor de autenticação Google...');
+      toast('Preparando login Google no navegador do sistema...');
       var resolved = await api('/google/oauth/resolve-url?origin=' + encodeURIComponent(origin));
-      if (!resolved || !resolved.reachable) {
-        state.settingsTab = 'google';
-        openModule('settings');
-        toast('Aegis Web não acessível nesta URL (404). Use a opção Google OAuth Client ID ou abra o Aegis Web primeiro.');
-        return;
+      if (resolved && resolved.origin) {
+        origin = resolved.origin;
+        state.cloudOrigin = origin;
       }
-      origin = resolved.origin || origin;
-      state.cloudOrigin = origin;
     } catch (e) {}
     var returnTo = window.location.origin + '/google/oauth/receive';
     var url = origin + '/?aegis_local_google_connect=1&return_to=' + encodeURIComponent(returnTo);
-    var popup = window.open(url, 'aegis_google_oauth', 'width=540,height=680,menubar=no,toolbar=no');
-    if (!popup) {
-      window.location.href = url;
+    var okOpen = await openExternalDesktopUrl(url);
+    startDesktopGoogleAuthPoll();
+    if (okOpen) {
+      toast('Navegador aberto! Conclua o login Google e volte para o Aegis.');
     } else {
-      toast('Conclua o login Google na janela aberta...');
+      window.location.href = url;
     }
   };
 
@@ -1879,7 +1922,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     toast('Conta Google conectada' + (email ? ': ' + email : '!'));
   };
 
-  window.connectGoogleDirectClientId = function() {
+  window.connectGoogleDirectClientId = async function() {
     var cid = (state.googleClientId || '').trim();
     if (!cid) {
       toast('Salve um Google OAuth Client ID primeiro.');
@@ -1899,10 +1942,12 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       + '&redirect_uri=' + encodeURIComponent(redirectUri)
       + '&response_type=token'
       + '&include_granted_scopes=true'
-      + '&prompt=consent'
+      + '&prompt=select_account'
       + '&scope=' + encodeURIComponent(scopes);
-    var popup = window.open(authUrl, 'aegis_google_direct_oauth', 'width=540,height=680');
-    if (!popup) window.location.href = authUrl;
+    var okOpen = await openExternalDesktopUrl(authUrl);
+    startDesktopGoogleAuthPoll();
+    if (!okOpen) window.location.href = authUrl;
+    else toast('Conclua a autorização Google no navegador do sistema...');
   };
 
   window.addEventListener('message', function(ev) {
@@ -2232,19 +2277,85 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     togglePopover('thinking', true);
   };
 
+  var pendingAndroidChatReqs = {};
+  var pendingAndroidShellReqs = {};
+
+  window.__onAndroidChatResult = function(reqId, jsonStr) {
+    var cb = pendingAndroidChatReqs[reqId];
+    if (!cb) return;
+    delete pendingAndroidChatReqs[reqId];
+    try {
+      cb.resolve(JSON.parse(jsonStr || '{}'));
+    } catch (e) {
+      cb.reject(new Error('Resposta inválida do Android.'));
+    }
+  };
+
+  window.__onAndroidShellResult = function(reqId, jsonStr) {
+    var cb = pendingAndroidShellReqs[reqId];
+    if (!cb) return;
+    delete pendingAndroidShellReqs[reqId];
+    try {
+      cb.resolve(JSON.parse(jsonStr || '{}'));
+    } catch (e) {
+      cb.reject(new Error('Saída inválida do shell Android.'));
+    }
+  };
+
+  function callAndroidChatAsync(promptText, modelPref) {
+    return new Promise(function(resolve, reject) {
+      var reqId = 'achat_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      var timer = setTimeout(function() {
+        if (pendingAndroidChatReqs[reqId]) {
+          delete pendingAndroidChatReqs[reqId];
+          reject(new Error('Tempo limite ao aguardar resposta do PC/Nuvem (75s). Verifique Wi-Fi ou conexão Cloud.'));
+        }
+      }, 75000);
+      pendingAndroidChatReqs[reqId] = {
+        resolve: function(val) { clearTimeout(timer); resolve(val); },
+        reject: function(err) { clearTimeout(timer); reject(err); }
+      };
+      try {
+        window.AegisAndroid.startChatPromptAsync(reqId, promptText, modelPref || 'auto');
+      } catch (e) {
+        clearTimeout(timer);
+        delete pendingAndroidChatReqs[reqId];
+        reject(e);
+      }
+    });
+  }
+
+  function callAndroidShellAsync(cmd, cwd) {
+    return new Promise(function(resolve, reject) {
+      var reqId = 'ash_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      var timer = setTimeout(function() {
+        if (pendingAndroidShellReqs[reqId]) {
+          delete pendingAndroidShellReqs[reqId];
+          reject(new Error('Tempo limite do comando shell no Android (25s).'));
+        }
+      }, 25000);
+      pendingAndroidShellReqs[reqId] = {
+        resolve: function(val) { clearTimeout(timer); resolve(val); },
+        reject: function(err) { clearTimeout(timer); reject(err); }
+      };
+      try {
+        window.AegisAndroid.execLocalShellAsync(reqId, cmd, cwd || '');
+      } catch (e) {
+        clearTimeout(timer);
+        delete pendingAndroidShellReqs[reqId];
+        reject(e);
+      }
+    });
+  }
+
   window.sendPrompt = async function(promptText, forceBgOverride) {
     var text = String(promptText || '').trim();
     if (!text || state.isSending) return;
 
-    if (IS_ANDROID_BRIDGE) {
-      toast('Conecte-se ao Aegis Cloud ou abra o HUD Remoto no módulo Android.');
-      openModule('devices');
-      return;
-    }
-
     var useBg = typeof forceBgOverride === 'boolean' ? forceBgOverride : state.forceBackground;
     state.isSending = true;
-    document.getElementById('btn-send').disabled = true;
+    var sendBtn = document.getElementById('btn-send');
+    if (sendBtn) sendBtn.disabled = true;
 
     state.messages.push({
       id: 'u_' + Date.now(),
@@ -2257,6 +2368,43 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
     triggerCoreShockwave(0.9);
     resetActivity(text);
+
+    if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.startChatPromptAsync) {
+      try {
+        setCoreVisualState('executing');
+        state.activity.phase = 'invoking';
+        state.activity.summary = 'Consultando PC conectado no Wi-Fi / Aegis Cloud...';
+        renderThinkingPanel();
+        var aRes = await callAndroidChatAsync(text, state.modelPreference);
+        state.activity.active = false;
+        state.activity.phase = 'idle';
+        setCoreVisualState('idle');
+        if (!aRes || aRes.ok === false) {
+          throw new Error((aRes && aRes.error) || 'Não foi possível obter resposta.');
+        }
+        if (Array.isArray(aRes.thinkingTrace)) {
+          state.activity.events = aRes.thinkingTrace.slice();
+          syncActivityCountsFromEvents();
+        }
+        var uA = aRes.usage || {};
+        state.activity.totalTokens = uA.totalTokens || 0;
+        state.activity.latencyMs = uA.latencyMs || 0;
+        renderThinkingPanel();
+        pushAssistantMessage(aRes);
+        triggerCoreShockwave(0.75);
+      } catch (err) {
+        state.activity.active = false;
+        state.activity.phase = 'idle';
+        setCoreVisualState('idle');
+        ingestTraceEvent({ kind: 'error', title: 'Erro: ' + err.message });
+        pushAssistantMessage({ reply: 'Erro: ' + err.message, trace: state.activity.events.slice() });
+        toast(err.message);
+      } finally {
+        state.isSending = false;
+        if (sendBtn) sendBtn.disabled = false;
+      }
+      return;
+    }
 
     try {
       var headers = { 'Content-Type': 'application/json' };
@@ -3036,44 +3184,69 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     var html = '<div class="grid-2">';
     // Shell Runner
     html += '<div class="spatial-card" style="padding:15px;display:flex;flex-direction:column;gap:10px;">'
-      + '<div style="font-size:13px;font-weight:700;color:#fff;">Terminal Nativo Seguro</div>'
+      + '<div style="font-size:13px;font-weight:700;color:#fff;">' + (IS_ANDROID_BRIDGE ? 'Shell Nativo do Android (/system/bin/sh)' : 'Terminal Nativo Seguro') + '</div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
-      + '<button class="btn sm" onclick="execShellCmd(\\'uname -a && uptime\\')">Sistema</button>'
-      + '<button class="btn sm" onclick="execShellCmd(\\'df -h\\')">Disco</button>'
-      + '<button class="btn sm" onclick="execShellCmd(\\'free -h\\')">Memória</button>'
-      + '<button class="btn sm" onclick="execShellCmd(\\'ps aux --sort=-%cpu | head -n 10\\')">Top CPU</button>'
+      + (IS_ANDROID_BRIDGE
+        ? '<button class="btn sm" onclick="execShellCmd(\\'uname -a && getprop ro.product.model\\')">Sistema</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'df -h /sdcard\\')">Disco</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'ls -la /sdcard\\')">Arquivos /sdcard</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'pm list packages -3 | head -n 30\\')">Apps Instalados</button>'
+        : '<button class="btn sm" onclick="execShellCmd(\\'uname -a && uptime\\')">Sistema</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'df -h\\')">Disco</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'free -h\\')">Memória</button>'
+          + '<button class="btn sm" onclick="execShellCmd(\\'ps aux --sort=-%cpu | head -n 10\\')">Top CPU</button>')
       + '</div>'
       + '<form onsubmit="event.preventDefault(); execShellCmd(document.getElementById(\\'term-inp\\').value);" style="display:flex;gap:7px;">'
-      + '<input id="term-inp" class="inp mono" placeholder="Digite um comando shell..." />'
+      + '<input id="term-inp" class="inp mono" placeholder="' + (IS_ANDROID_BRIDGE ? 'Ex: ls -la /sdcard/Download' : 'Digite um comando shell...') + '" />'
       + '<button class="btn primary" type="submit">Executar</button>'
       + '</form>'
       + '<pre class="mono" style="flex:1;min-height:220px;max-height:360px;overflow:auto;background:rgba(0,0,0,0.52);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:12px;font-size:11.5px;color:#e2e8f0;white-space:pre-wrap;">'
-      + esc(state.terminalOut || 'Pronto. Comandos destrutivos pedem confirmação explícita.')
+      + esc(state.terminalOut || (IS_ANDROID_BRIDGE ? 'Shell Android pronto. Execute comandos diretamente no aparelho.' : 'Pronto. Comandos destrutivos pedem confirmação explícita.'))
       + '</pre></div>';
 
     // Local File Browser & Viewer/Editor
     html += '<div class="spatial-card" style="padding:15px;display:flex;flex-direction:column;gap:10px;">'
-      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">'
-      + '<div style="font-size:13px;font-weight:700;color:#fff;">Arquivos Locais</div>'
-      + '<div style="display:flex;gap:6px;">'
-      + '<button class="btn sm" onclick="loadLocalFiles(\\'\\')">Home</button>'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">'
+      + '<div style="font-size:13px;font-weight:700;color:#fff;">' + (IS_ANDROID_BRIDGE ? 'Arquivos do Android' : 'Arquivos Locais') + '</div>'
+      + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
+      + '<button class="btn sm" onclick="loadLocalFiles(\\'\\')">' + (IS_ANDROID_BRIDGE ? '/sdcard' : 'Home') + '</button>'
       + '<button class="btn sm" onclick="goParentDir()">Subir</button>'
-      + '</div></div>'
-      + '<div class="mono" style="font-size:11px;color:var(--amber-soft);overflow:hidden;text-overflow:ellipsis;">' + esc(state.currentDir || '~') + '</div>';
+      + '<button class="btn sm" onclick="refreshCurrentLocalDir()">Atualizar</button>'
+      + '</div></div>';
+
+    if (IS_ANDROID_BRIDGE && state.androidQuickRoots && state.androidQuickRoots.length) {
+      html += '<div style="display:flex;gap:5px;flex-wrap:wrap;">';
+      for (var ri = 0; ri < state.androidQuickRoots.length; ri++) {
+        var qr = state.androidQuickRoots[ri];
+        html += '<button class="btn sm" onclick="openAndroidQuickRoot(' + ri + ')">' + esc(qr.label) + '</button>';
+      }
+      html += '</div>';
+    }
+
+    if (IS_ANDROID_BRIDGE && state.androidStorageGranted === false) {
+      html += '<div style="padding:10px 12px;border-radius:12px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.38);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">'
+        + '<span style="font-size:11.5px;color:#fde68a;">Ative <strong>Acesso Total aos Arquivos</strong> para ler /sdcard, Downloads e Documentos no Android.</span>'
+        + '<button class="btn sm primary" onclick="requestAndroidFilesPermission()">Conceder Acesso</button>'
+        + '</div>';
+    }
+
+    html += '<div class="mono" style="font-size:11px;color:var(--amber-soft);overflow:hidden;text-overflow:ellipsis;">' + esc(state.currentDir || (IS_ANDROID_BRIDGE ? '/sdcard' : '~')) + '</div>';
 
     if (state.openFile) {
       var f = state.openFile;
       html += '<div style="display:flex;align-items:center;justify-content:space-between;">'
         + '<span style="font-size:12px;font-weight:700;color:var(--cyan-soft);">' + esc(f.name) + '</span>'
         + '<button class="btn sm" onclick="closeLocalFileView()">Voltar à lista</button></div>';
-      var mediaUrl = '/file/media?path=' + encodeURIComponent(f.path) + '&token=' + encodeURIComponent(state.token);
-      if (f.kind === 'image') {
+      var mediaUrl = IS_ANDROID_BRIDGE
+        ? (f.dataUrl || '')
+        : ('/file/media?path=' + encodeURIComponent(f.path) + '&token=' + encodeURIComponent(state.token));
+      if (f.kind === 'image' && mediaUrl) {
         html += '<img src="' + mediaUrl + '" style="max-width:100%;max-height:300px;border-radius:12px;object-fit:contain;background:#000;" />';
-      } else if (f.kind === 'video') {
+      } else if (!IS_ANDROID_BRIDGE && f.kind === 'video') {
         html += '<video src="' + mediaUrl + '" controls style="width:100%;max-height:300px;border-radius:12px;background:#000;"></video>';
-      } else if (f.kind === 'audio') {
+      } else if (!IS_ANDROID_BRIDGE && f.kind === 'audio') {
         html += '<audio src="' + mediaUrl + '" controls style="width:100%;"></audio>';
-      } else if (f.kind === 'pdf') {
+      } else if (!IS_ANDROID_BRIDGE && f.kind === 'pdf') {
         html += '<iframe src="' + mediaUrl + '" style="width:100%;height:300px;border:none;border-radius:12px;background:#fff;"></iframe>';
       } else if (f.editable) {
         html += '<textarea id="local-file-editor" class="txt mono" style="height:240px;font-size:12px;">' + esc(f.content || '') + '</textarea>'
@@ -3083,6 +3256,9 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
     } else {
       html += '<div style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;">';
+      if (!state.filesList.length) {
+        html += '<div style="font-size:12px;color:var(--muted);padding:10px 4px;">' + (IS_ANDROID_BRIDGE ? 'Pasta vazia ou aguardando permissão de arquivos do Android.' : 'Pasta vazia.') + '</div>';
+      }
       for (var fi = 0; fi < state.filesList.length; fi++) {
         var entry = state.filesList[fi];
         var isDir = entry.type === 'directory';
@@ -3097,9 +3273,35 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     body.innerHTML = html;
   }
 
+  window.openAndroidQuickRoot = function(idx) {
+    if (!state.androidQuickRoots || !state.androidQuickRoots[idx]) return;
+    loadLocalFiles(state.androidQuickRoots[idx].path || '');
+  };
+
+  window.refreshCurrentLocalDir = function() {
+    loadLocalFiles(state.currentDir || '');
+  };
+
+  window.requestAndroidFilesPermission = function() {
+    if (window.AegisAndroid && window.AegisAndroid.openFilesPermission) {
+      window.AegisAndroid.openFilesPermission();
+      toast('Conceda a permissão e toque em Atualizar.');
+    }
+  };
+
   window.execShellCmd = async function(cmd, confirmed) {
     if (!cmd || !cmd.trim()) return;
     try {
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.execLocalShellAsync) {
+        state.terminalOut = '$ ' + cmd + '\\nExecutando no Android...';
+        if (state.activeModule === 'terminal') renderModuleContent();
+        var aRes = await callAndroidShellAsync(cmd, state.currentDir || '');
+        state.terminalOut = '$ ' + cmd + '  [exit ' + (aRes.exitCode != null ? aRes.exitCode : 0) + ']\\n'
+          + (aRes.stdout || '')
+          + (aRes.stderr ? '\\n[stderr]\\n' + aRes.stderr : '');
+        if (state.activeModule === 'terminal') renderModuleContent();
+        return;
+      }
       var res = await api('/exec', { method: 'POST', body: { command: cmd, confirmed: Boolean(confirmed) } });
       if (res.requiresConfirmation) {
         openConfirmModal({ pendingCommand: cmd });
@@ -3112,6 +3314,19 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
   window.loadLocalFiles = async function(dirPath) {
     try {
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.listLocalFilesJson) {
+        var aData = JSON.parse(window.AegisAndroid.listLocalFilesJson(dirPath || '') || '{}');
+        state.currentDir = aData.dir || '';
+        state.parentDir = aData.parentDir || '';
+        state.filesList = aData.entries || [];
+        state.androidStorageGranted = aData.storageGranted !== false;
+        if (Array.isArray(aData.quickRoots)) state.androidQuickRoots = aData.quickRoots;
+        state.openFile = null;
+        if (aData.hint) toast(aData.hint);
+        else if (aData.error) toast(aData.error);
+        if (state.activeModule === 'terminal') renderModuleContent();
+        return;
+      }
       var data = await api('/files?path=' + encodeURIComponent(dirPath || ''));
       state.currentDir = data.dir || '';
       state.parentDir = data.parentDir || '';
@@ -3128,12 +3343,22 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   window.openLocalEntryByIndex = function(idx) {
     var entry = state.filesList[idx];
     if (!entry) return;
-    if (entry.type === 'directory') loadLocalFiles(entry.fullPath);
-    else openLocalFile(entry.fullPath);
+    if (entry.type === 'directory') loadLocalFiles(entry.fullPath || entry.path);
+    else openLocalFile(entry.fullPath || entry.path);
   };
 
   window.openLocalFile = async function(fp) {
     try {
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.readLocalFileJson) {
+        var fRes = JSON.parse(window.AegisAndroid.readLocalFileJson(fp || '') || '{}');
+        if (!fRes || !fRes.ok) {
+          toast((fRes && fRes.error) || 'Não foi possível abrir o arquivo.');
+          return;
+        }
+        state.openFile = fRes;
+        renderModuleContent();
+        return;
+      }
       state.openFile = await api('/file?path=' + encodeURIComponent(fp));
       renderModuleContent();
     } catch (e) { toast(e.message); }
@@ -3143,6 +3368,16 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     if (!state.openFile) return;
     try {
       var content = document.getElementById('local-file-editor').value;
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.writeLocalFileJson) {
+        var wRes = JSON.parse(window.AegisAndroid.writeLocalFileJson(state.openFile.path || '', content) || '{}');
+        if (!wRes || !wRes.ok) {
+          toast((wRes && wRes.error) || 'Falha ao salvar arquivo no Android.');
+          return;
+        }
+        state.openFile.content = content;
+        toast('Arquivo salvo no Android!');
+        return;
+      }
       await api('/file/save', { method: 'POST', body: { path: state.openFile.path, content: content } });
       state.openFile.content = content;
       toast('Arquivo salvo com sucesso!');
@@ -3514,13 +3749,22 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   };
 
   window.connectManualGoogleToken = async function() {
-    var tok = (document.getElementById('g-manual-token').value || '').trim();
-    if (!tok) return;
+    var inp = document.getElementById('g-manual-token');
+    var tok = (inp ? inp.value : '').trim();
+    if (!tok) { toast('Cole o token Google (ya29...) primeiro.'); return; }
     try {
-      await api('/google/sync', { method: 'POST', body: { token: tok } });
-      await refreshStatusAndGoogle();
-      renderModuleContent();
-      toast('Google Workspace conectado via token!');
+      var res = await api('/google/oauth/manual-token', { method: 'POST', body: { token: tok } });
+      if (res && res.ok) {
+        if (inp) inp.value = '';
+        state.driveAuthExpired = false;
+        state.driveError = '';
+        await refreshStatusAndGoogle();
+        loadDriveFolder('root');
+        renderModuleContent();
+        toast('Google Workspace conectado: ' + (res.email || 'OK') + '!');
+      } else {
+        toast((res && res.error) || 'Token Google inválido ou expirado.');
+      }
     } catch (e) { toast(e.message); }
   };
 

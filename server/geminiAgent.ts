@@ -559,7 +559,7 @@ export function estimateLongRunningMission(
 
 function promptLikelyNeedsTools(prompt: string): boolean {
   const lower = prompt.toLowerCase();
-  return /(linux|windows|terminal|pasta|arquivo|disco|memória|memoria|cpu|comando|downloads|logs|script|diretório|diretorio|gmail|email|e-mail|drive|agenda|calendar|docs|sheets|planilha|tasks|tarefa|nuvem|android|ios|iphone|ipad|celular|dispositivo|adb|termux|notificaç|bateria|site|url|http|web|portal|sub-menu|submenu|anexo|navegue|acesse|rotina|login|desenhe|projete|tela|painel|dashboard|gráfico|grafico|diagrama|html|câmera|camera|lembre|salve na memória|nova função|nova ferramenta|auto-evolução|evolua|meu computador|minha máquina)/.test(
+  return /(linux|windows|terminal|shell|pasta|arquivo|disco|memória|memoria|cpu|comando|downloads|logs|script|diretório|diretorio|gmail|email|e-mail|drive|agenda|calendar|docs|sheets|planilha|tasks|tarefa|nuvem|android|ios|iphone|ipad|celular|telefone|smartphone|tablet|aparelho|dispositivo|conectado|pareado|malha|mesh|adb|termux|notificaç|bateria|app|aplicativo|pacote|whatsapp|instagram|youtube|chrome|site|url|http|web|portal|sub-menu|submenu|anexo|navegue|acesse|rotina|login|desenhe|projete|tela|painel|dashboard|gráfico|grafico|diagrama|html|câmera|camera|lembre|salve na memória|nova função|nova ferramenta|auto-evolução|evolua|meu computador|minha máquina|pc)/.test(
     lower
   );
 }
@@ -3321,8 +3321,32 @@ export async function executeAgentToolCall(params: {
       return { toolResult, step: { tool: name, args, status: 'executed', result: { count: devices.length } } };
     }
 
+    const resolveCloudDeviceId = (rawId: unknown): string => {
+      const q = String(rawId || '').trim();
+      const all = memory.listPairedDevices();
+      if (all.length === 0) return q;
+      if (q) {
+        const exact = all.find((d) => d.id === q);
+        if (exact) return exact.id;
+        const ql = q.toLowerCase();
+        const byNameOrPlat = all.find(
+          (d) =>
+            d.name.toLowerCase().includes(ql) ||
+            d.platform.toLowerCase().includes(ql) ||
+            (ql.includes('celular') && d.platform === 'android') ||
+            (ql.includes('telefone') && d.platform === 'android') ||
+            (ql.includes('pc') && (d.platform === 'linux' || d.platform === 'windows'))
+        );
+        if (byNameOrPlat) return byNameOrPlat.id;
+      }
+      const onlineAndroid = all.find((d) => d.status === 'online' && d.platform === 'android');
+      if (onlineAndroid) return onlineAndroid.id;
+      const onlineAny = all.find((d) => d.status === 'online');
+      return (onlineAny || all[0]).id;
+    };
+
     if (name === 'device_inspect_data') {
-      const devId = String(args.deviceId || '').trim();
+      const devId = resolveCloudDeviceId(args.deviceId);
       const rec = memory.getPairedDeviceById(devId);
       if (!rec) {
         toolResult = { ok: false, error: `Dispositivo "${devId}" não encontrado. Chame devices_list_all primeiro.` };
@@ -3339,23 +3363,23 @@ export async function executeAgentToolCall(params: {
     }
 
     if (name === 'device_list_files') {
-      const devId = String(args.deviceId || '').trim();
+      const devId = resolveCloudDeviceId(args.deviceId);
       const targetPath = String(args.path || '/sdcard');
       const res = await deviceHub.dispatchDeviceCommand(devId, 'list_files', { path: targetPath });
-      toolResult = res.ok ? { ok: true, transport: res.transport, ...(typeof res.output === 'object' && res.output ? (res.output as object) : { output: res.output }) } : { ok: false, error: res.error };
-      return { toolResult, step: { tool: name, args, status: res.ok ? 'executed' : 'error', result: { ok: res.ok, path: targetPath } } };
+      toolResult = res.ok ? { ok: true, deviceId: devId, transport: res.transport, ...(typeof res.output === 'object' && res.output ? (res.output as object) : { output: res.output }) } : { ok: false, error: res.error };
+      return { toolResult, step: { tool: name, args: { deviceId: devId, path: targetPath }, status: res.ok ? 'executed' : 'error', result: { ok: res.ok, path: targetPath } } };
     }
 
     if (name === 'device_read_file') {
-      const devId = String(args.deviceId || '').trim();
+      const devId = resolveCloudDeviceId(args.deviceId);
       const targetPath = String(args.path || '');
       const res = await deviceHub.dispatchDeviceCommand(devId, 'read_file', { path: targetPath });
-      toolResult = res.ok ? { ok: true, transport: res.transport, ...(typeof res.output === 'object' && res.output ? (res.output as object) : { output: res.output }) } : { ok: false, error: res.error };
-      return { toolResult, step: { tool: name, args, status: res.ok ? 'executed' : 'error', result: { ok: res.ok, path: targetPath } } };
+      toolResult = res.ok ? { ok: true, deviceId: devId, transport: res.transport, ...(typeof res.output === 'object' && res.output ? (res.output as object) : { output: res.output }) } : { ok: false, error: res.error };
+      return { toolResult, step: { tool: name, args: { deviceId: devId, path: targetPath }, status: res.ok ? 'executed' : 'error', result: { ok: res.ok, path: targetPath } } };
     }
 
     if (name === 'device_execute_action') {
-      const devId = String(args.deviceId || '').trim();
+      const devId = resolveCloudDeviceId(args.deviceId);
       const commandType = String(args.commandType || 'shell').trim();
       const payload = safeParseJson<Record<string, unknown>>(args.payloadJson, {});
       if (deviceHub.isDestructiveDeviceCommand(commandType, payload)) {
@@ -3375,7 +3399,7 @@ export async function executeAgentToolCall(params: {
       }
       const res = await deviceHub.dispatchDeviceCommand(devId, commandType, payload);
       toolResult = res.ok
-        ? { ok: true, commandId: res.commandId, queued: Boolean(res.queued), transport: res.transport, output: res.output }
+        ? { ok: true, deviceId: devId, commandId: res.commandId, queued: Boolean(res.queued), transport: res.transport, output: res.output }
         : { ok: false, error: res.error };
       return {
         toolResult,
@@ -3734,14 +3758,15 @@ export async function runAssistantTurn(params: {
 
   const systemInstruction = directConversationalOnly
     ? `Você é Aegis, assistente autônomo estilo J.A.R.V.I.S. Responda em Português (Brasil) de forma clara, direta, precisa e concisa.
-Agora: ${nowIso} | Usuário: ${params.userEmail || 'Operador'}${factsBlock ? `\nMemória:\n${factsBlock}` : ''}${recentBlock ? `\nRecente:\n${recentBlock}` : ''}`
-    : `Você é Aegis (Curador & Orquestrador Autônomo J.A.R.V.I.S.): opera máquina local (Linux/Windows), dispositivos Android/iOS, navegação web/sub-menus, Google Workspace, telas holográficas e auto-evolução de código (\`evaluate_and_evolve_capability\`).
-Agora: ${nowIso} | Usuário: ${params.userEmail || 'Operador'} | Modo: ${params.mode} | Google: ${workspaceConnected ? 'ATIVO' : 'OFF'}${savedCreds.length ? ` | Cofre: ${savedCreds.slice(0, 5).join(', ')}` : ''}${evolvedCaps.length ? ` | Skills: ${evolvedCaps.slice(0, 6).map((c) => c.name).join(', ')}` : ''}${hasDevices ? `\nDispositivos:\n${devicesBlock}` : ''}${factsBlock ? `\nMemória:\n${factsBlock}` : ''}${recentBlock ? `\nRecente:\n${recentBlock}` : ''}
+Agora: ${nowIso} | Usuário: ${params.userEmail || 'Operador'}${hasDevices ? `\nDispositivos conectados:\n${devicesBlock}` : ''}${factsBlock ? `\nMemória:\n${factsBlock}` : ''}${recentBlock ? `\nRecente:\n${recentBlock}` : ''}`
+    : `Você é Aegis (Curador & Orquestrador Autônomo J.A.R.V.I.S.): opera máquina local (Linux/Windows), dispositivos Android/iOS conectados, navegação web/sub-menus, Google Workspace, telas holográficas e auto-evolução de código (\`evaluate_and_evolve_capability\`).
+Agora: ${nowIso} | Usuário: ${params.userEmail || 'Operador'} | Modo: ${params.mode} | Google: ${workspaceConnected ? 'ATIVO' : 'OFF'}${savedCreds.length ? ` | Cofre: ${savedCreds.slice(0, 5).join(', ')}` : ''}${evolvedCaps.length ? ` | Skills: ${evolvedCaps.slice(0, 6).map((c) => c.name).join(', ')}` : ''}${hasDevices ? `\nDispositivos conectados neste momento:\n${devicesBlock}` : ''}${factsBlock ? `\nMemória:\n${factsBlock}` : ''}${recentBlock ? `\nRecente:\n${recentBlock}` : ''}
 Regras:
 1. Responda em Português (Brasil), técnico, objetivo e verificável.
-2. Com dossiê de trabalhadores: audite, corrija lacunas e entregue resposta final coesa sem repetir ferramentas já executadas com sucesso.
-3. Analise sempre saídas reais (stdout/stderr/arquivos) e sugira próximos passos úteis.
-4. Ações não destrutivas executam livremente; ações destrutivas, login web ou mutações Google pedem confirmação.`;
+2. Quando o operador mencionar seu celular, Android, PC ou dispositivos conectados, identifique-os imediatamente pelo bloco "Dispositivos conectados" acima e execute as ferramentas reais (\`devices_list_all\`, \`device_list_files\`, \`device_read_file\`, \`device_execute_action\` com \`shell\`, \`list_apps\`, \`open_app\`, \`telemetry\`, \`search_files\`, \`write_file\`, \`tap\`, \`swipe\`, \`keyevent\`, \`notify\`, etc.).
+3. Com dossiê de trabalhadores: audite, corrija lacunas e entregue resposta final coesa sem repetir ferramentas já executadas com sucesso.
+4. Analise sempre saídas reais (stdout/stderr/arquivos/apps) e sugira próximos passos úteis.
+5. Ações não destrutivas executam livremente; ações destrutivas, login web ou mutações Google pedem confirmação.`;
 
   const initialUserText = workerDossierText
     ? `Solicitação do operador:\n${params.prompt}\n\n---\n[DOSSIÊ DOS TRABALHADORES]\n${workerDossierText}\n---\nRevise os achados acima e entregue a resposta final polida (execute ferramenta extra só se realmente faltar dado).`

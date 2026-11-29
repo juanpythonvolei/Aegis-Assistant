@@ -980,6 +980,39 @@ const tools = [
           required: ['localPath'],
         },
       },
+      {
+        name: 'devices_list_connected',
+        description: 'Lista todos os dispositivos conectados ao Aegis neste momento (Android/PC via Wi-Fi LAN P2P, Nuvem ou ADB) com IDs, nomes, IPs, plataformas, status e capacidades.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            rescan: { type: Type.BOOLEAN, description: 'Se true, dispara uma varredura rapida na rede Wi-Fi e ADB antes de listar.' },
+          },
+        },
+      },
+      {
+        name: 'device_read_overview',
+        description: 'Faz uma leitura completa imediata (telemetria/bateria/sistema, aplicativos instalados e arquivos da raiz /sdcard) de um dispositivo conectado (ex: celular Android). Se deviceId for omitido, seleciona automaticamente o Android conectado.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            deviceId: { type: Type.STRING, description: 'ID ou nome/plataforma do dispositivo (opcional se houver Android conectado)' },
+          },
+        },
+      },
+      {
+        name: 'device_exec_command',
+        description: 'Executa qualquer leitura ou comando diretamente em um dispositivo conectado (Android via Wi-Fi LAN/Nuvem/ADB ou outro PC). Comandos suportados: telemetry, list_files (payload: {path}), read_file (payload: {path}), write_file (payload: {path, content}), search_files (payload: {path, pattern}), list_apps (payload: {query, includeSystem}), open_app (payload: {packageName ou query}), shell (payload: {command, cwd}), tap (payload: {x, y}), swipe, keyevent (payload: {key}), ui_dump, notify (payload: {title, text}), clipboard_sync (payload: {text}).',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            deviceId: { type: Type.STRING, description: 'ID, nome ou plataforma do dispositivo (opcional: se omitido, escolhe automaticamente o Android/peer conectado)' },
+            commandType: { type: Type.STRING, description: 'telemetry, list_files, read_file, write_file, search_files, list_apps, open_app, shell, tap, swipe, keyevent, ui_dump, notify ou clipboard_sync' },
+            payloadJson: { type: Type.STRING, description: 'JSON com os parametros do comando (ex: {"path":"/sdcard/Download"} ou {"command":"ls -la /sdcard"} ou {"query":"WhatsApp"})' },
+          },
+          required: ['commandType'],
+        },
+      },
     ],
   },
 ];
@@ -1088,9 +1121,8 @@ const server = http.createServer(async (req, res) => {
       '    const d = await r.json();',
       '    if (!r.ok) throw new Error(d.error || "Falha ao gravar token");',
       '    st.className = "ok";',
-      '    st.textContent = "Google conectado (" + (d.email || email || "Conta Google") + ")! Retornando para a HUD 3D...";',
+      '    st.innerHTML = "Google conectado (" + (d.email || email || "Conta Google") + ")!<br/><span style=\\"color:#94a3b8;font-weight:400;font-size:12px\\">O Aegis Desktop já recebeu a autorização automaticamente. Pode fechar esta aba e voltar para o aplicativo.</span>";',
       '    if (window.opener && !window.opener.closed) { try { window.opener.postMessage({ type: "aegis-google-oauth-complete", email: d.email || email }, "*"); } catch {} setTimeout(() => window.close(), 1100); }',
-      '    else { setTimeout(() => { location.href = "/"; }, 1100); }',
       '  } catch (e) { st.className = "err"; st.textContent = "Erro: " + (e.message || e); }',
       '})();',
       '</script></body></html>',
@@ -1826,13 +1858,16 @@ const server = http.createServer(async (req, res) => {
   function buildLocalSubtasks(promptStr, route) {
     const lower = String(promptStr || '').toLowerCase();
     const tasks = [];
+    if (/(android|celular|telefone|smartphone|tablet|aparelho|dispositivo|conectado|pareado|malha|mesh|adb|bateria|aplicativo|whatsapp|instagram|youtube|pacote|notifica)/i.test(lower)) {
+      tasks.push({ id: 'st_devices', label: 'Controlador de Dispositivos Conectados', objective: 'Identificar dispositivos conectados na malha/ADB e executar leituras de sistema, apps, arquivos ou comandos shell neles', model: 'gemini-3.1-flash-lite' });
+    }
     if (/(site|url|http|naveg|portal|login|extrai|anexo)/i.test(lower)) {
       tasks.push({ id: 'st_web', label: 'Operador Web', objective: 'Mapear página, links, menus e extrair dados solicitados', model: 'gemini-3.1-flash-lite' });
     }
     if (/(drive|gmail|email|e-mail|agenda|calend|google|nuvem|tarefa|tasks)/i.test(lower)) {
       tasks.push({ id: 'st_google', label: 'Coletor Google Workspace', objective: 'Consultar Drive, Gmail, Agenda e Tarefas sincronizados', model: 'gemini-3.1-flash-lite' });
     }
-    if (/(arquivo|pasta|disco|cpu|ram|terminal|comando|processo|servi|downloads|home|bash|linux|windows)/i.test(lower)) {
+    if (/(arquivo|pasta|disco|cpu|ram|terminal|comando|processo|servi|downloads|home|bash|linux|windows|shell)/i.test(lower)) {
       tasks.push({ id: 'st_sys', label: 'Inspetor de Sistema Local', objective: 'Executar leitura/busca local e coletar métricas da máquina', model: 'gemini-3.1-flash-lite' });
     }
     if (tasks.length === 0) {
@@ -1842,6 +1877,48 @@ const server = http.createServer(async (req, res) => {
       }
     }
     return tasks.slice(0, 3);
+  }
+
+  function resolveConnectedPeerForAI(rawId) {
+    const peers = getUnifiedMeshPeers();
+    if (peers.length === 0) return null;
+    const q = String(rawId || '').trim();
+    if (q) {
+      const exact = peers.find((p) => p.id === q || (p.adbSerial && ('adb:' + p.adbSerial) === q));
+      if (exact) return exact;
+      const ql = q.toLowerCase();
+      const matched = peers.find((p) =>
+        String(p.name || '').toLowerCase().includes(ql) ||
+        String(p.platform || '').toLowerCase().includes(ql) ||
+        String(p.lanIp || '').includes(ql) ||
+        ((ql.includes('celular') || ql.includes('telefone') || ql.includes('smartphone') || ql.includes('android')) && String(p.platform || '').toLowerCase() === 'android') ||
+        ((ql.includes('pc') || ql.includes('computador')) && (String(p.platform || '').toLowerCase() === 'linux' || String(p.platform || '').toLowerCase() === 'windows'))
+      );
+      if (matched) return matched;
+    }
+    const androidPeer = peers.find((p) => String(p.platform || '').toLowerCase() === 'android');
+    return androidPeer || peers[0];
+  }
+
+  function buildConnectedDevicesContextForAI() {
+    const peers = getUnifiedMeshPeers();
+    if (peers.length === 0) {
+      return {
+        count: 0,
+        peers: [],
+        summary: 'Nenhum dispositivo externo conectado no momento (apenas este computador ' + os.hostname() + ').',
+      };
+    }
+    const lines = peers.map((p) => {
+      const tr = Array.isArray(p.transports) ? p.transports.join('+') : 'lan';
+      const caps = Array.isArray(p.capabilities) ? p.capabilities.join(',') : 'telemetry,list_files,read_file,list_apps,open_app,shell';
+      return '- [' + p.id + '] ' + (p.name || p.id) + ' (' + (p.platform || 'android') + ' · ' + tr + (p.lanIp ? ' · IP ' + p.lanIp : '') + (p.adbSerial ? ' · ADB ' + p.adbSerial : '') + ') · ONLINE · Capacidades: ' + caps;
+    });
+    return {
+      count: peers.length,
+      peers,
+      summary: peers.length + ' dispositivo(s) conectado(s) AGORA e prontos para comandos:\\n' + lines.join('\\n'),
+    };
   }
 
   async function runLocalOrchestration(params, emit) {
@@ -1896,6 +1973,14 @@ const server = http.createServer(async (req, res) => {
     const googleContextSummary = cloud.google?.token
       ? 'Conectado (' + cloud.google.email + ') · Última sync: ' + (gCache.lastSyncAt || 'agora') + ' · Cache: ' + (gCache.drive?.length || 0) + ' arq Drive, ' + (gCache.gmail?.length || 0) + ' e-mails, ' + (gCache.calendar?.length || 0) + ' eventos, ' + (gCache.tasks?.length || 0) + ' tarefas.'
       : 'Desconectado (o usuário pode conectar a conta Google direto no menu Google Sync do app local)';
+
+    if (adbPeersCache.length === 0) {
+      try { adbPeersCache = await listAdbDevicesDesktop(); } catch {}
+    }
+    const devicesCtx = buildConnectedDevicesContextForAI();
+    const callerDeviceBanner = params.callerDevice?.name
+      ? ' | Mensagem enviada diretamente do dispositivo conectado: ' + params.callerDevice.name + ' (' + (params.callerDevice.platform || 'android') + (params.callerDevice.id ? ' · ID ' + params.callerDevice.id : '') + ')'
+      : '';
 
     const addUsageMeta = (um) => {
       if (!um) return;
@@ -2018,6 +2103,72 @@ const server = http.createServer(async (req, res) => {
           status = 'awaiting_confirmation';
           pendingConfirmations.push({ id: 'lconf_' + Date.now(), type: 'google_upload', action_type: 'google_drive_upload_local', target: String(call.args?.localPath || ''), summary: 'Enviar arquivo local "' + String(call.args?.localPath || '') + '" ao Google Drive', payload: call.args || {} });
           toolResult = { status: 'AWAITING_USER_CONFIRMATION' };
+        } else if (call.name === 'devices_list_connected') {
+          if (call.args?.rescan) {
+            triggerLanDiscoveryProbe();
+            try { adbPeersCache = await listAdbDevicesDesktop(); } catch {}
+            await probeKnownLanPeers();
+            await new Promise((r) => setTimeout(r, 350));
+          }
+          const snap = getMeshStatusSnapshot();
+          toolResult = {
+            ok: true,
+            self: { id: snap.selfId, name: snap.name, platform: snap.platform, lanIps: snap.lanIps },
+            count: snap.peers.length,
+            devices: snap.peers,
+            transports: snap.transports,
+          };
+          outputs.push({ tool: 'devices_list_connected', count: snap.peers.length });
+        } else if (call.name === 'device_read_overview') {
+          const peer = resolveConnectedPeerForAI(call.args?.deviceId);
+          if (!peer) {
+            toolResult = { ok: false, error: 'Nenhum dispositivo externo conectado no momento. Abra o Aegis no Android no mesmo Wi-Fi ou conecte via USB/ADB.' };
+            status = 'error';
+          } else {
+            const [telR, appsR, filesR] = await Promise.all([
+              execMeshPeerCommand(peer.id, 'telemetry', {}),
+              execMeshPeerCommand(peer.id, 'list_apps', { includeSystem: false }),
+              execMeshPeerCommand(peer.id, 'list_files', { path: peer.platform === 'android' ? '/sdcard' : '.' }),
+            ]);
+            toolResult = {
+              ok: true,
+              device: { id: peer.id, name: peer.name, platform: peer.platform, lanIp: peer.lanIp, transports: peer.transports },
+              telemetry: telR.ok ? telR.output : { error: telR.error },
+              apps: appsR.ok ? appsR.output : { error: appsR.error },
+              files: filesR.ok ? filesR.output : { error: filesR.error },
+            };
+            outputs.push({ tool: 'device_read_overview', peerId: peer.id, peerName: peer.name });
+          }
+        } else if (call.name === 'device_exec_command') {
+          const peer = resolveConnectedPeerForAI(call.args?.deviceId);
+          const cmdType = String(call.args?.commandType || 'telemetry').trim();
+          let payloadObj = {};
+          if (call.args?.payloadJson) {
+            try { payloadObj = JSON.parse(String(call.args.payloadJson)); } catch { payloadObj = {}; }
+          }
+          if (!peer) {
+            toolResult = { ok: false, error: 'Nenhum dispositivo externo conectado encontrado na malha/ADB.' };
+            status = 'error';
+          } else if (cmdType === 'shell' && isMutating(String(payloadObj.command || ''))) {
+            status = 'awaiting_confirmation';
+            pendingConfirmations.push({
+              id: 'lconf_' + Date.now(),
+              type: 'command',
+              action_type: 'device_exec_command',
+              target: peer.name + ': ' + String(payloadObj.command || ''),
+              summary: 'Executar comando shell destrutivo em ' + peer.name + ': ' + String(payloadObj.command || ''),
+              command: String(payloadObj.command || ''),
+              payload: { peerId: peer.id, commandType: cmdType, payload: payloadObj },
+            });
+            toolResult = { status: 'AWAITING_USER_CONFIRMATION', device: peer.name, command: payloadObj.command };
+          } else {
+            const resPeer = await execMeshPeerCommand(peer.id, cmdType, payloadObj);
+            toolResult = resPeer.ok
+              ? { ok: true, deviceId: peer.id, deviceName: peer.name, transportUsed: resPeer.transportUsed, output: resPeer.output }
+              : { ok: false, deviceId: peer.id, deviceName: peer.name, error: resPeer.error };
+            if (!resPeer.ok) status = 'error';
+            outputs.push({ tool: 'device_exec_command', peerName: peer.name, commandType: cmdType, ok: Boolean(resPeer.ok) });
+          }
         }
       } catch (toolErr) {
         status = 'error';
@@ -2038,7 +2189,7 @@ const server = http.createServer(async (req, res) => {
 
     emitRouting({ phase: 'analyzing', activeModel: 'gemini-3.1-flash-lite', tier: route.tier, reason: 'Analisando complexidade e subdivisão de subagentes...' });
     const isTrivial = /^(oi|olá|ola|bom dia|boa tarde|boa noite|ok|obrigado|valeu|ping|teste)[\\s!?.]*$/i.test(prompt);
-    const needsToolHint = /(arquivo|pasta|home|download|disco|cpu|ram|memória|memoria|processo|serviço|servico|comando|terminal|bash|exec|abrir|abre|site|url|http|login|logar|drive|gmail|email|e-mail|agenda|calendário|calendario|tarefa|tasks|android|adb|google|sincron|tela|desenhe)/i.test(prompt);
+    const needsToolHint = /(arquivo|pasta|home|download|disco|cpu|ram|memória|memoria|processo|serviço|servico|comando|terminal|shell|bash|exec|abrir|abre|site|url|http|login|logar|drive|gmail|email|e-mail|agenda|calendário|calendario|tarefa|tasks|android|celular|telefone|smartphone|tablet|aparelho|dispositivo|conectado|pareado|malha|mesh|bateria|app|aplicativo|pacote|whatsapp|instagram|youtube|adb|google|sincron|tela|desenhe|pc|computador)/i.test(prompt);
 
     if ((isTrivial || (effectivePref === 'gemini-3.1-flash-lite' && !needsToolHint) || (route.tier === 'lite' && !needsToolHint && prompt.length <= 120)) && (effectivePref === 'auto' || effectivePref === 'gemini-3.1-flash-lite')) {
       curationSkipped = true;
@@ -2047,7 +2198,7 @@ const server = http.createServer(async (req, res) => {
         model: 'gemini-3.1-flash-lite',
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         config: {
-          systemInstruction: 'Você é o Aegis Local em ' + os.hostname() + '. Responda em Português de forma direta e concisa.',
+          systemInstruction: 'Você é o Aegis Local em ' + os.hostname() + ' (' + (IS_WIN ? 'Windows' : 'Linux') + ')' + callerDeviceBanner + '.\\nDispositivos conectados agora:\\n' + devicesCtx.summary + '\\nResponda em Português de forma direta e concisa.',
           includeThoughts: true,
         },
       });
@@ -2116,7 +2267,7 @@ const server = http.createServer(async (req, res) => {
             model: st.model,
             contents: workerContents,
             config: {
-              systemInstruction: 'Você é o Subagente Trabalhador "' + st.label + '" do Aegis Local em ' + os.hostname() + ' (' + (IS_WIN ? 'Windows' : 'Linux') + '). Google: ' + googleContextSummary + '. Execute ferramentas necessárias e devolva um dossiê objetivo e completo em Português.',
+              systemInstruction: 'Você é o Subagente Trabalhador "' + st.label + '" do Aegis Local em ' + os.hostname() + ' (' + (IS_WIN ? 'Windows' : 'Linux') + ')' + callerDeviceBanner + '. Google: ' + googleContextSummary + '.\\nDispositivos conectados agora:\\n' + devicesCtx.summary + '\\nSe o usuário perguntar sobre celular/Android/dispositivos conectados ou pedir para ler arquivos, apps, bateria ou executar comandos neles, use imediatamente devices_list_connected, device_read_overview ou device_exec_command. Execute as ferramentas necessárias e devolva um dossiê objetivo e completo em Português.',
               tools,
               includeThoughts: true,
             },
@@ -2231,7 +2382,7 @@ const server = http.createServer(async (req, res) => {
       role: 'curator',
     });
 
-    const systemInstruction = 'Você é o Curador Sênior do Aegis Local em ' + os.hostname() + ' (' + (IS_WIN ? 'Windows' : 'Linux') + '). Google: ' + googleContextSummary + '. Pasta sync: ' + GOOGLE_SYNC_DIR + '. Revise criticamente o trabalho dos subagentes, corrija lacunas e entregue uma resposta clara e polida em Português.\\nMemória:\\n- ' + facts;
+    const systemInstruction = 'Você é o Curador Sênior do Aegis Local em ' + os.hostname() + ' (' + (IS_WIN ? 'Windows' : 'Linux') + ')' + callerDeviceBanner + '. Google: ' + googleContextSummary + '. Pasta sync: ' + GOOGLE_SYNC_DIR + '.\\nDispositivos conectados neste momento:\\n' + devicesCtx.summary + '\\nSempre identifique automaticamente os dispositivos conectados acima e use as ferramentas device_exec_command / device_read_overview / devices_list_connected para ler arquivos, apps, telemetria e executar comandos reais neles quando solicitado. Revise criticamente o trabalho dos subagentes, corrija lacunas e entregue uma resposta clara e polida em Português.\\nMemória:\\n- ' + facts;
     const curatorPrompt = workerDossier
       ? 'Solicitação do operador:\\n' + prompt + '\\n\\n[DOSSIÊ DOS SUBAGENTES TRABALHADORES]\\n' + workerDossier + '\\n\\nFaça a curadoria final (use ferramentas extras somente se faltar informação crítica).'
       : prompt;
@@ -2507,9 +2658,71 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, message: 'Ponte com Aegis Cloud iniciada.' });
   }
 
+  if (pathname === '/system/open-external' && req.method === 'POST') {
+    try {
+      const { url: targetUrl } = await readBody(req);
+      const clean = String(targetUrl || '').trim();
+      if (!/^https?:\\/\\//i.test(clean)) {
+        return sendJson(res, 400, { ok: false, error: 'URL externa inválida.' });
+      }
+      if (IS_WIN) {
+        execNative('Start-Process ' + JSON.stringify(clean)).catch(() => {});
+      } else {
+        const { spawn } = await import('node:child_process');
+        try {
+          const child = spawn('xdg-open', [clean], { detached: true, stdio: 'ignore' });
+          child.unref();
+        } catch {
+          execNative('nohup xdg-open ' + JSON.stringify(clean) + ' >/dev/null 2>&1 &').catch(() => {});
+        }
+      }
+      return sendJson(res, 200, { ok: true, opened: clean });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
+  if (pathname === '/google/oauth/manual-token' && req.method === 'POST') {
+    try {
+      const body = await readBody(req);
+      const token = String(body.token || '').trim();
+      let email = String(body.email || '').trim();
+      if (token.length < 16) {
+        return sendJson(res, 400, { ok: false, error: 'Cole um token OAuth Google válido (geralmente começa com ya29...).' });
+      }
+      if (!email) {
+        try {
+          const uRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+            headers: { Authorization: 'Bearer ' + token },
+          });
+          if (uRes.ok) {
+            const u = await uRes.json();
+            email = u.email || u.name || 'Google User';
+          }
+        } catch {}
+      }
+      const cloud = loadCloudConnections();
+      cloud.google = { token, email: email || 'Google User', updatedAt: new Date().toISOString() };
+      saveCloudConnections(cloud);
+      let snap = null;
+      try {
+        snap = await runFullGoogleWorkspaceSync(token, cloud.google.email);
+      } catch {}
+      return sendJson(res, 200, {
+        ok: true,
+        email: cloud.google.email,
+        synced: Boolean(snap && !snap.authExpired),
+        authExpired: Boolean(snap && snap.authExpired),
+        error: snap?.lastError || '',
+      });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
   if (pathname === '/google/oauth/resolve-url' && req.method === 'GET') {
     const settings = loadLocalSettings();
-    const requested = (url.searchParams.get('origin') || settings.cloudOrigin || process.env.AEGIS_CLOUD_URL || '').trim().replace(/\\/+$/, '');
+    const requested = (reqUrl.searchParams.get('origin') || settings.cloudOrigin || process.env.AEGIS_CLOUD_URL || '').trim().replace(/\\/+$/, '');
     const candidates = [];
     if (requested) candidates.push(requested);
     if (requested && requested.includes('ais-pre-')) {
@@ -2524,7 +2737,7 @@ const server = http.createServer(async (req, res) => {
     for (const cand of candidates) {
       if (!/^https?:\\/\\//i.test(cand)) continue;
       const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 3200);
+      const t = setTimeout(() => controller.abort(), 5500);
       try {
         const probe = await fetch(cand + '/', { method: 'GET', redirect: 'manual', signal: controller.signal });
         lastStatus = probe.status;
@@ -2543,9 +2756,10 @@ const server = http.createServer(async (req, res) => {
       try { saveLocalSettings({ cloudOrigin: resolvedOrigin }); } catch {}
     }
     return sendJson(res, 200, {
-      ok: reachable,
+      ok: true,
       origin: resolvedOrigin,
       reachable,
+      allowDirectOpen: true,
       status: lastStatus,
       fallbackUsed: Boolean(requested && resolvedOrigin !== requested),
     });
@@ -2806,7 +3020,7 @@ function buildLanBeaconPacket(kind = 'aegis-mesh-v1') {
     lanIps,
     meshPort: LAN_MESH_PORT,
     authMode: sec.source,
-    capabilities: ['ping', 'telemetry', 'list_files', 'read_file', 'shell', 'clipboard_sync', 'adb_bridge'],
+    capabilities: ['ping', 'telemetry', 'list_files', 'read_file', 'write_file', 'search_files', 'shell', 'chat_prompt', 'clipboard_sync', 'adb_bridge'],
     ts: Date.now(),
   });
 }
@@ -2941,14 +3155,48 @@ async function handleLocalMeshCommand(commandType, payload = {}, fromName = 'pee
     const fp = path.resolve(HOME, String(payload.path || ''));
     return { ok: true, output: { path: fp, content: fs.readFileSync(fp, 'utf-8').slice(0, 120000) } };
   }
+  if (commandType === 'write_file') {
+    const fp = path.resolve(HOME, String(payload.path || ''));
+    if (!payload.path) return { ok: false, error: 'Caminho obrigatório.' };
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.writeFileSync(fp, String(payload.content || ''), 'utf-8');
+    return { ok: true, output: { path: fp, bytesWritten: Buffer.byteLength(String(payload.content || ''), 'utf-8') } };
+  }
+  if (commandType === 'search_files') {
+    const dir = path.resolve(HOME, String(payload.path || '.'));
+    const pat = String(payload.pattern || '').trim();
+    if (!pat) return { ok: false, error: 'Padrão de busca obrigatório.' };
+    const searchCmd = IS_WIN
+      ? 'Get-ChildItem -Path ' + JSON.stringify(dir) + ' -Recurse -Depth 3 -Filter "*' + pat + '*" -ErrorAction SilentlyContinue | Select-Object -First 40 -ExpandProperty FullName'
+      : 'find "' + dir.replace(/"/g, '') + '" -maxdepth 3 -iname "*' + pat.replace(/"/g, '') + '*" 2>/dev/null | head -n 40';
+    const { stdout } = await execNative(searchCmd);
+    return { ok: true, output: { path: dir, pattern: pat, matches: String(stdout || '').split(/\\r?\\n/).filter(Boolean) } };
+  }
   if (commandType === 'shell') {
     const cmd = String(payload.command || '').trim();
     if (!cmd) return { ok: false, error: 'Comando vazio.' };
     if (isDestructiveMeshShell(cmd)) {
       return { ok: false, error: 'Comando destrutivo bloqueado na execução automática de malha.' };
     }
-    const out = await execNative(cmd, HOME);
+    const out = await execNative(cmd, payload.cwd ? path.resolve(HOME, String(payload.cwd)) : HOME);
     return { ok: true, output: out };
+  }
+  if (commandType === 'chat_prompt') {
+    const promptTxt = String(payload.prompt || '').trim();
+    if (!promptTxt) return { ok: false, error: 'Prompt vazio.' };
+    if (!process.env.GEMINI_API_KEY) {
+      return { ok: false, needsCloudFallback: true, error: 'API Key Gemini ainda não configurada no PC; tentando nuvem.' };
+    }
+    try {
+      const result = await runLocalOrchestration({
+        prompt: promptTxt,
+        modelPreference: String(payload.modelPreference || 'auto'),
+        callerDevice: payload.callerDevice || { name: fromName, platform: 'android' },
+      });
+      return { ok: true, output: result };
+    } catch (e) {
+      return { ok: false, needsCloudFallback: true, error: e.message || 'Falha no chat via PC.' };
+    }
   }
   if (commandType === 'google_auth_request') {
     const cloud = loadCloudConnections();
