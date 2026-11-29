@@ -2395,6 +2395,21 @@ object AegisConfig {
             .apply()
     }
 
+    fun getGeminiApiKey(ctx: Context): String {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("gemini_api_key", "") ?: ""
+    }
+
+    fun setGeminiApiKey(ctx: Context, key: String) {
+        val clean = key.trim()
+        val ed = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (clean.isBlank()) ed.remove("gemini_api_key") else ed.putString("gemini_api_key", clean)
+        ed.apply()
+    }
+
+    fun hasGeminiApiKey(ctx: Context): Boolean {
+        return getGeminiApiKey(ctx).isNotBlank()
+    }
+
     fun getEffectiveMeshSecret(ctx: Context, peerId: String = ""): Pair<String, String> {
         val key = getMeshKey(ctx).trim()
         if (key.isNotBlank()) return Pair(key, "custom_key")
@@ -3064,6 +3079,8 @@ class MainActivity : AppCompatActivity() {
                     put("paired", AegisConfig.getDeviceToken(this@MainActivity).isNotBlank())
                     put("googleConnected", AegisConfig.getGoogleAccessToken(this@MainActivity).isNotBlank())
                     put("googleEmail", AegisConfig.getGoogleEmail(this@MainActivity))
+                    put("hasApiKey", AegisConfig.hasGeminiApiKey(this@MainActivity))
+                    put("hasGeminiApiKey", AegisConfig.hasGeminiApiKey(this@MainActivity))
                     put("biometricAvailable", bioAvail)
                     put("biometricEnabled", bioAvail && AegisConfig.isBiometricEnabled(this@MainActivity))
                     put("autoPairLan", AegisConfig.isAutoPairLanEnabled(this@MainActivity))
@@ -3498,6 +3515,111 @@ class MainActivity : AppCompatActivity() {
                 }
             }.start()
         }
+
+        @JavascriptInterface
+        fun saveGeminiApiKey(apiKey: String?): String {
+            return try {
+                val clean = (apiKey ?: "").trim()
+                if (clean.isNotBlank()) {
+                    AegisConfig.setGeminiApiKey(this@MainActivity, clean)
+                }
+                JSONObject().apply {
+                    put("ok", true)
+                    put("hasApiKey", AegisConfig.hasGeminiApiKey(this@MainActivity))
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao salvar chave Gemini")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearGeminiApiKey(): String {
+            AegisConfig.setGeminiApiKey(this@MainActivity, "")
+            return JSONObject().apply {
+                put("ok", true)
+                put("hasApiKey", false)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun saveServerOrigin(origin: String?): String {
+            return try {
+                val clean = (origin ?: "").trim()
+                if (clean.isNotBlank()) {
+                    AegisConfig.setServerOrigin(this@MainActivity, clean)
+                }
+                JSONObject().apply {
+                    put("ok", true)
+                    put("serverOrigin", AegisConfig.getServerOrigin(this@MainActivity))
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao salvar URL do servidor")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun pullGeminiKeyFromLan(): String {
+            return try {
+                AegisForegroundService.pullGeminiKeyFromLanSync(this@MainActivity).toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Falha ao sincronizar chave Gemini do PC")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun listGoogleDriveFolderAsync(reqId: String?, folderId: String?, query: String?) {
+            val safeId = (reqId ?: "drv_0").trim()
+            Thread {
+                val resJson = try {
+                    AegisForegroundService.listGoogleDriveFilesSync(this@MainActivity, folderId, query).toString()
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "Falha ao consultar Google Drive")
+                    }.toString()
+                }
+                runOnUiThread {
+                    webView.post {
+                        webView.evaluateJavascript(
+                            "window.__onAndroidDriveResult && window.__onAndroidDriveResult(" + JSONObject.quote(safeId) + ", " + JSONObject.quote(resJson) + ");",
+                            null
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun syncGoogleWorkspaceAsync(reqId: String?) {
+            val safeId = (reqId ?: "gsync_0").trim()
+            Thread {
+                val resJson = try {
+                    AegisForegroundService.syncGoogleWorkspaceSnapshotSync(this@MainActivity).toString()
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "Falha ao sincronizar Google Workspace")
+                    }.toString()
+                }
+                runOnUiThread {
+                    webView.post {
+                        webView.evaluateJavascript(
+                            "window.__onAndroidGoogleSyncResult && window.__onAndroidGoogleSyncResult(" + JSONObject.quote(safeId) + ", " + JSONObject.quote(resJson) + ");",
+                            null
+                        )
+                    }
+                }
+            }.start()
+        }
     }
 }
 `
@@ -3556,8 +3678,10 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -3731,6 +3855,13 @@ class AegisForegroundService : Service() {
                             status = "online",
                             lastSeenMs = System.currentTimeMillis()
                         )
+                        if (!AegisConfig.hasGeminiApiKey(ctx)) {
+                            meshScope.launch {
+                                try {
+                                    pullGeminiKeyFromLanSync(ctx)
+                                } catch (_: Exception) {}
+                            }
+                        }
                         shared
                     } else {
                         ""
@@ -4322,6 +4453,26 @@ class AegisForegroundService : Service() {
                             output.put("email", em)
                         }
                     }
+                    "gemini_key_sync" -> {
+                        val key = payload.optString("geminiApiKey", "").trim()
+                        if (key.isBlank()) {
+                            ok = false
+                            output.put("error", "geminiApiKey obrigatoria.")
+                        } else {
+                            AegisConfig.setGeminiApiKey(ctx, key)
+                            output.put("synced", true)
+                        }
+                    }
+                    "gemini_key_request" -> {
+                        val key = AegisConfig.getGeminiApiKey(ctx)
+                        if (key.isBlank()) {
+                            ok = false
+                            output.put("error", "GEMINI_API_KEY nao configurada neste Android.")
+                        } else {
+                            output.put("hasKey", true)
+                            output.put("geminiApiKey", key)
+                        }
+                    }
                     else -> {
                         ok = false
                         output.put("error", "Comando nao suportado no Android: " + cmdType)
@@ -4705,13 +4856,502 @@ class AegisForegroundService : Service() {
             return JSONObject().apply { put("ok", false); put("error", "Aplicativo nao encontrado: " + q) }
         }
 
+        private val androidChatHistory = ArrayList<JSONObject>()
+
+        private fun googleApiGetJson(token: String, url: String): Pair<Int, JSONObject> {
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer " + token)
+                .get()
+                .build()
+            return httpClient.newCall(req).execute().use { resp ->
+                val txt = resp.body?.string() ?: "{}"
+                val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
+                Pair(resp.code, parsed)
+            }
+        }
+
+        fun listGoogleDriveFilesSync(ctx: Context, folderId: String? = "root", query: String? = null): JSONObject {
+            val tok = AegisConfig.getGoogleAccessToken(ctx)
+            if (tok.isBlank()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Google Workspace nao conectado no Android.")
+                }
+            }
+            val fid = (folderId ?: "root").trim().ifBlank { "root" }
+            val qClean = (query ?: "").trim().replace("'", "\\\\'")
+            val qExpr = when {
+                qClean.isNotBlank() -> "trashed=false and name contains '" + qClean + "'"
+                fid == "folders" -> "trashed=false and mimeType='application/vnd.google-apps.folder'"
+                fid == "recent" -> "trashed=false"
+                else -> "trashed=false and '" + fid.replace("'", "") + "' in parents"
+            }
+            val url = "https://www.googleapis.com/drive/v3/files?pageSize=40&orderBy=folder,modifiedTime%20desc" +
+                "&fields=files(id,name,mimeType,modifiedTime,size,webViewLink)" +
+                "&q=" + URLEncoder.encode(qExpr, "UTF-8")
+            return try {
+                val (code, body) = googleApiGetJson(tok, url)
+                if (code == 401 || code == 403) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("googleAuthExpired", true)
+                        put("error", "Sessao Google expirada ou sem permissao de Drive. Toque em Reconectar Google.")
+                    }
+                }
+                if (code !in 200..299) {
+                    val errMsg = body.optJSONObject("error")?.optString("message", "HTTP " + code) ?: ("HTTP " + code)
+                    return JSONObject().apply { put("ok", false); put("error", errMsg) }
+                }
+                val files = body.optJSONArray("files") ?: JSONArray()
+                JSONObject().apply {
+                    put("ok", true)
+                    put("folderId", fid)
+                    put("files", files)
+                }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "Erro ao acessar Google Drive")
+                }
+            }
+        }
+
+        fun listGoogleGmailSync(ctx: Context, query: String? = null, maxResults: Int = 8): JSONObject {
+            val tok = AegisConfig.getGoogleAccessToken(ctx)
+            if (tok.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Google Workspace nao conectado.") }
+            }
+            val lim = maxResults.coerceIn(1, 15)
+            val qPart = if (!query.isNullOrBlank()) "&q=" + URLEncoder.encode(query.trim(), "UTF-8") else ""
+            val url = "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=" + lim + qPart
+            return try {
+                val (code, body) = googleApiGetJson(tok, url)
+                if (code == 401 || code == 403) {
+                    return JSONObject().apply { put("ok", false); put("googleAuthExpired", true); put("error", "Sessao Gmail expirada.") }
+                }
+                val refs = body.optJSONArray("messages") ?: JSONArray()
+                val out = JSONArray()
+                val takeCount = minOf(refs.length(), lim)
+                for (i in 0 until takeCount) {
+                    val mid = refs.optJSONObject(i)?.optString("id", "") ?: ""
+                    if (mid.isBlank()) continue
+                    val mUrl = "https://gmail.googleapis.com/gmail/v1/users/me/messages/" + mid +
+                        "?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date"
+                    val (mc, mObj) = googleApiGetJson(tok, mUrl)
+                    if (mc in 200..299) {
+                        var subject = "(Sem assunto)"
+                        var from = ""
+                        var date = ""
+                        val headers = mObj.optJSONObject("payload")?.optJSONArray("headers") ?: JSONArray()
+                        for (h in 0 until headers.length()) {
+                            val ho = headers.optJSONObject(h) ?: continue
+                            when (ho.optString("name", "").lowercase()) {
+                                "subject" -> subject = ho.optString("value", subject)
+                                "from" -> from = ho.optString("value", from)
+                                "date" -> date = ho.optString("value", date)
+                            }
+                        }
+                        out.put(JSONObject().apply {
+                            put("id", mid)
+                            put("subject", subject)
+                            put("from", from)
+                            put("date", date)
+                            put("snippet", mObj.optString("snippet", ""))
+                        })
+                    }
+                }
+                JSONObject().apply { put("ok", true); put("messages", out) }
+            } catch (e: Exception) {
+                JSONObject().apply { put("ok", false); put("error", e.message ?: "Erro ao consultar Gmail") }
+            }
+        }
+
+        fun listGoogleCalendarSync(ctx: Context, maxResults: Int = 10): JSONObject {
+            val tok = AegisConfig.getGoogleAccessToken(ctx)
+            if (tok.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Google Workspace nao conectado.") }
+            }
+            val nowIso = Instant.now().toString()
+            val url = "https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime" +
+                "&maxResults=" + maxResults.coerceIn(1, 20) +
+                "&timeMin=" + URLEncoder.encode(nowIso, "UTF-8")
+            return try {
+                val (code, body) = googleApiGetJson(tok, url)
+                if (code == 401 || code == 403) {
+                    return JSONObject().apply { put("ok", false); put("googleAuthExpired", true); put("error", "Sessao Agenda expirada.") }
+                }
+                val items = body.optJSONArray("items") ?: JSONArray()
+                val out = JSONArray()
+                for (i in 0 until items.length()) {
+                    val ev = items.optJSONObject(i) ?: continue
+                    val startObj = ev.optJSONObject("start")
+                    val startVal = startObj?.optString("dateTime", "")?.ifBlank { startObj.optString("date", "") } ?: ""
+                    out.put(JSONObject().apply {
+                        put("id", ev.optString("id", ""))
+                        put("summary", ev.optString("summary", "Evento"))
+                        put("start", startVal)
+                        put("location", ev.optString("location", ""))
+                    })
+                }
+                JSONObject().apply { put("ok", true); put("events", out) }
+            } catch (e: Exception) {
+                JSONObject().apply { put("ok", false); put("error", e.message ?: "Erro ao consultar Agenda") }
+            }
+        }
+
+        fun listGoogleTasksSync(ctx: Context): JSONObject {
+            val tok = AegisConfig.getGoogleAccessToken(ctx)
+            if (tok.isBlank()) {
+                return JSONObject().apply { put("ok", false); put("error", "Google Workspace nao conectado.") }
+            }
+            return try {
+                val (code, body) = googleApiGetJson(tok, "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?maxResults=20")
+                if (code !in 200..299) {
+                    return JSONObject().apply { put("ok", false); put("error", "HTTP " + code) }
+                }
+                val items = body.optJSONArray("items") ?: JSONArray()
+                val out = JSONArray()
+                for (i in 0 until items.length()) {
+                    val tk = items.optJSONObject(i) ?: continue
+                    out.put(JSONObject().apply {
+                        put("id", tk.optString("id", ""))
+                        put("title", tk.optString("title", ""))
+                        put("status", tk.optString("status", "needsAction"))
+                    })
+                }
+                JSONObject().apply { put("ok", true); put("tasks", out) }
+            } catch (e: Exception) {
+                JSONObject().apply { put("ok", false); put("error", e.message ?: "Erro ao consultar Tarefas") }
+            }
+        }
+
+        fun syncGoogleWorkspaceSnapshotSync(ctx: Context): JSONObject {
+            val tok = AegisConfig.getGoogleAccessToken(ctx)
+            val em = AegisConfig.getGoogleEmail(ctx)
+            if (tok.isBlank()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("connected", false)
+                    put("email", "")
+                }
+            }
+            val drv = listGoogleDriveFilesSync(ctx, "root", null)
+            val gml = listGoogleGmailSync(ctx, null, 8)
+            val cal = listGoogleCalendarSync(ctx, 10)
+            val tsk = listGoogleTasksSync(ctx)
+            val authExpired = drv.optBoolean("googleAuthExpired") || gml.optBoolean("googleAuthExpired") || cal.optBoolean("googleAuthExpired")
+            val driveArr = drv.optJSONArray("files") ?: JSONArray()
+            val gmailArr = gml.optJSONArray("messages") ?: JSONArray()
+            val calArr = cal.optJSONArray("events") ?: JSONArray()
+            val tasksArr = tsk.optJSONArray("tasks") ?: JSONArray()
+            return JSONObject().apply {
+                put("ok", !authExpired)
+                put("connected", true)
+                put("googleAuthExpired", authExpired)
+                put("email", em)
+                if (authExpired) put("lastError", "Token Google expirado. Toque em Reconectar Google.")
+                put("counts", JSONObject().apply {
+                    put("drive", driveArr.length())
+                    put("gmail", gmailArr.length())
+                    put("calendar", calArr.length())
+                    put("tasks", tasksArr.length())
+                })
+                put("snapshot", JSONObject().apply {
+                    put("drive", driveArr)
+                    put("gmail", gmailArr)
+                    put("calendar", calArr)
+                    put("tasks", tasksArr)
+                })
+            }
+        }
+
+        private fun buildAndroidGeminiToolsJson(): JSONArray {
+            fun decl(name: String, desc: String, props: Map<String, Pair<String, String>>, req: List<String> = emptyList()): JSONObject {
+                val pObj = JSONObject()
+                for ((k, v) in props) {
+                    pObj.put(k, JSONObject().apply { put("type", v.first); put("description", v.second) })
+                }
+                return JSONObject().apply {
+                    put("name", name)
+                    put("description", desc)
+                    put("parameters", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", pObj)
+                        if (req.isNotEmpty()) put("required", JSONArray(req))
+                    })
+                }
+            }
+            val decls = JSONArray().apply {
+                put(decl("android_shell", "Executa um comando no shell local (/system/bin/sh) deste celular Android.", mapOf(
+                    "command" to Pair("STRING", "Comando shell a executar"),
+                    "cwd" to Pair("STRING", "Diretorio de trabalho opcional")
+                ), listOf("command")))
+                put(decl("android_list_files", "Lista arquivos e pastas no armazenamento deste celular Android.", mapOf(
+                    "path" to Pair("STRING", "Caminho da pasta (vazio para raiz legivel /sdcard)")
+                )))
+                put(decl("android_read_file", "Le o conteudo de um arquivo de texto no Android.", mapOf(
+                    "path" to Pair("STRING", "Caminho completo do arquivo")
+                ), listOf("path")))
+                put(decl("android_write_file", "Cria ou sobrescreve um arquivo de texto no Android.", mapOf(
+                    "path" to Pair("STRING", "Caminho do arquivo"),
+                    "content" to Pair("STRING", "Conteudo do arquivo")
+                ), listOf("path", "content")))
+                put(decl("android_search_files", "Busca arquivos por nome nas pastas do Android.", mapOf(
+                    "pattern" to Pair("STRING", "Trecho do nome do arquivo"),
+                    "path" to Pair("STRING", "Pasta base opcional")
+                ), listOf("pattern")))
+                put(decl("android_list_apps", "Lista aplicativos instalados neste Android.", mapOf(
+                    "query" to Pair("STRING", "Filtro opcional de nome ou pacote")
+                )))
+                put(decl("android_open_app", "Abre um aplicativo instalado neste Android por nome ou pacote.", mapOf(
+                    "query" to Pair("STRING", "Nome ou pacote do app (ex: WhatsApp, Chrome)")
+                ), listOf("query")))
+                put(decl("android_device_status", "Retorna bateria, IPs, armazenamento, permissoes e dispositivos conectados na malha.", emptyMap()))
+                put(decl("google_drive_list", "Lista ou busca arquivos/pastas na conta Google Drive conectada.", mapOf(
+                    "query" to Pair("STRING", "Busca opcional por nome"),
+                    "folderId" to Pair("STRING", "ID da pasta ou root/folders/recent")
+                )))
+                put(decl("google_gmail_list", "Lista e-mails recentes ou busca mensagens no Gmail conectado.", mapOf(
+                    "query" to Pair("STRING", "Filtro Gmail opcional")
+                )))
+                put(decl("google_calendar_list", "Lista proximos eventos na Google Agenda conectada.", emptyMap()))
+                put(decl("mesh_exec_peer", "Executa um comando em outro dispositivo conectado na malha (ex: PC Linux/Windows no Wi-Fi).", mapOf(
+                    "peerId" to Pair("STRING", "ID do dispositivo peer"),
+                    "commandType" to Pair("STRING", "Tipo do comando: ping, telemetry, shell, list_files, read_file, write_file, search_files"),
+                    "payloadJson" to Pair("STRING", "JSON de parametros do comando (ex: {\\"command\\":\\"ls -la\\"})")
+                ), listOf("peerId", "commandType")))
+            }
+            return JSONArray().apply {
+                put(JSONObject().apply { put("functionDeclarations", decls) })
+            }
+        }
+
+        private fun executeAndroidGeminiTool(ctx: Context, name: String, args: JSONObject): JSONObject {
+            return when (name) {
+                "android_shell" -> executeLocalShell(ctx, args.optString("command", ""), args.optString("cwd", "").ifBlank { null }, 20)
+                "android_list_files" -> listLocalFiles(ctx, args.optString("path", "").ifBlank { null })
+                "android_read_file" -> readLocalFile(ctx, args.optString("path", ""))
+                "android_write_file" -> writeLocalFile(ctx, args.optString("path", ""), args.optString("content", ""))
+                "android_search_files" -> searchLocalFiles(ctx, args.optString("path", "").ifBlank { null }, args.optString("pattern", ""))
+                "android_list_apps" -> listInstalledApps(ctx, args.optString("query", "").ifBlank { null }, false)
+                "android_open_app" -> openAppSmart(ctx, args.optString("query", ""))
+                "android_device_status" -> {
+                    val battIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    val lvl = battIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                    val scl = battIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                    val pct = if (lvl >= 0 && scl > 0) (lvl * 100) / scl else -1
+                    val peersArr = JSONArray()
+                    for ((p, trs) in getMergedPeers()) {
+                        peersArr.put(JSONObject().apply {
+                            put("id", p.id)
+                            put("name", p.name)
+                            put("platform", p.platform)
+                            put("lanIp", p.lanIp)
+                            put("status", p.status)
+                            put("transports", JSONArray(trs))
+                        })
+                    }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("model", Build.MANUFACTURER + " " + Build.MODEL)
+                        put("androidVersion", Build.VERSION.RELEASE)
+                        put("batteryPercent", pct)
+                        put("storageGranted", isStorageAccessGranted(ctx))
+                        put("lanIps", JSONArray(getLocalIpv4Addresses()))
+                        put("googleConnected", AegisConfig.getGoogleAccessToken(ctx).isNotBlank())
+                        put("googleEmail", AegisConfig.getGoogleEmail(ctx))
+                        put("connectedPeers", peersArr)
+                    }
+                }
+                "google_drive_list" -> listGoogleDriveFilesSync(ctx, args.optString("folderId", "root"), args.optString("query", "").ifBlank { null })
+                "google_gmail_list" -> listGoogleGmailSync(ctx, args.optString("query", "").ifBlank { null }, 8)
+                "google_calendar_list" -> listGoogleCalendarSync(ctx, 10)
+                "mesh_exec_peer" -> {
+                    val pid = args.optString("peerId", "").trim()
+                    val ctype = args.optString("commandType", "ping").trim()
+                    val pJson = args.optString("payloadJson", "{}").trim()
+                    val pObj = try { JSONObject(if (pJson.isBlank()) "{}" else pJson) } catch (_: Exception) { JSONObject() }
+                    execPeerCommandSync(ctx, pid, ctype, pObj)
+                }
+                else -> JSONObject().apply { put("ok", false); put("error", "Ferramenta desconhecida: " + name) }
+            }
+        }
+
+        fun runDirectAndroidGeminiSync(ctx: Context, apiKey: String, prompt: String, modelPreference: String = "auto"): JSONObject {
+            val startedMs = System.currentTimeMillis()
+            val modelsToTry = when (modelPreference.lowercase()) {
+                "pro" -> listOf("gemini-2.5-pro", "gemini-2.5-flash")
+                "flash" -> listOf("gemini-2.5-flash", "gemini-2.0-flash")
+                else -> listOf("gemini-2.5-flash", "gemini-2.0-flash")
+            }
+            val battIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val lvl = battIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scl = battIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val battPct = if (lvl >= 0 && scl > 0) (lvl * 100) / scl else -1
+            val peers = getMergedPeers()
+            val peersLine = if (peers.isEmpty()) "Nenhum PC ou outro dispositivo online no momento (modo autonomo Android)."
+            else peers.joinToString("; ") { it.first.name + " [id=" + it.first.id + ", " + it.first.platform + ", ip=" + it.first.lanIp + "]" }
+            val gConnected = AegisConfig.getGoogleAccessToken(ctx).isNotBlank()
+            val gEmail = AegisConfig.getGoogleEmail(ctx)
+            val sysPrompt = "Voce e o Aegis, assistente de IA autonomo rodando nativamente neste celular Android (" +
+                Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + "). " +
+                "Responda sempre em portugues do Brasil, de forma clara, direta e util. " +
+                "Voce funciona de forma 100% independente do PC, e tambem pode interagir com PCs quando estiverem na malha. " +
+                "Status atual: bateria=" + (if (battPct >= 0) battPct.toString() + "%" else "N/D") +
+                ", acesso_arquivos=" + (if (isStorageAccessGranted(ctx)) "CONCEDIDO" else "PENDENTE") +
+                ", google_workspace=" + (if (gConnected) "CONECTADO (" + gEmail + ")" else "NAO_CONECTADO") +
+                ", dispositivos_na_malha=[" + peersLine + "]. " +
+                "Use as ferramentas disponiveis sempre que o usuario pedir para ver/editar arquivos, executar shell, abrir ou listar apps, consultar Drive/Gmail/Agenda ou controlar outro dispositivo conectado."
+
+            val contents = JSONArray()
+            synchronized(androidChatHistory) {
+                val startIdx = maxOf(0, androidChatHistory.size - 10)
+                for (i in startIdx until androidChatHistory.size) {
+                    contents.put(androidChatHistory[i])
+                }
+            }
+            val userTurn = JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().apply {
+                    put(JSONObject().apply { put("text", prompt) })
+                })
+            }
+            contents.put(userTurn)
+
+            val toolsArr = buildAndroidGeminiToolsJson()
+            val trace = JSONArray()
+            var totalTokens = 0
+            var usedModel = modelsToTry.first()
+            var lastErr = "Falha ao chamar Gemini API"
+
+            for (round in 0 until 5) {
+                var respObj: JSONObject? = null
+                for (mName in modelsToTry) {
+                    usedModel = mName
+                    val bodyJson = JSONObject().apply {
+                        put("systemInstruction", JSONObject().apply {
+                            put("parts", JSONArray().apply { put(JSONObject().apply { put("text", sysPrompt) }) })
+                        })
+                        put("contents", contents)
+                        put("tools", toolsArr)
+                        put("generationConfig", JSONObject().apply {
+                            put("temperature", 0.4)
+                            put("maxOutputTokens", 2048)
+                        })
+                    }.toString()
+                    val url = "https://generativelanguage.googleapis.com/v1beta/models/" + mName + ":generateContent?key=" + URLEncoder.encode(apiKey, "UTF-8")
+                    val req = Request.Builder()
+                        .url(url)
+                        .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    val callResult = try {
+                        chatHttpClient.newCall(req).execute().use { resp ->
+                            val txt = resp.body?.string() ?: "{}"
+                            val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
+                            Pair(resp.code, parsed)
+                        }
+                    } catch (e: Exception) {
+                        lastErr = e.message ?: "Erro de rede ao conectar na Gemini API"
+                        Pair(0, JSONObject())
+                    }
+                    if (callResult.first in 200..299) {
+                        respObj = callResult.second
+                        break
+                    } else {
+                        val apiMsg = callResult.second.optJSONObject("error")?.optString("message", "") ?: ""
+                        lastErr = if (apiMsg.isNotBlank()) apiMsg else ("HTTP " + callResult.first)
+                        if (callResult.first != 404 && callResult.first != 429 && callResult.first != 503) {
+                            break
+                        }
+                    }
+                }
+                if (respObj == null) {
+                    return JSONObject().apply { put("ok", false); put("error", "Gemini API: " + lastErr) }
+                }
+                totalTokens += respObj.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0) ?: 0
+                val cand = respObj.optJSONArray("candidates")?.optJSONObject(0)
+                val modelContent = cand?.optJSONObject("content")
+                val parts = modelContent?.optJSONArray("parts") ?: JSONArray()
+                val fnCalls = mutableListOf<JSONObject>()
+                val textBuf = StringBuilder()
+                for (i in 0 until parts.length()) {
+                    val p = parts.optJSONObject(i) ?: continue
+                    val fc = p.optJSONObject("functionCall")
+                    if (fc != null) {
+                        fnCalls.add(fc)
+                    } else if (p.has("text")) {
+                        val t = p.optString("text", "")
+                        if (t.isNotBlank()) {
+                            if (textBuf.isNotEmpty()) textBuf.append("\\n")
+                            textBuf.append(t)
+                        }
+                    }
+                }
+                if (fnCalls.isEmpty()) {
+                    val finalReply = textBuf.toString().trim().ifBlank { "Concluido sem texto de resposta." }
+                    synchronized(androidChatHistory) {
+                        androidChatHistory.add(userTurn)
+                        androidChatHistory.add(JSONObject().apply {
+                            put("role", "model")
+                            put("parts", JSONArray().apply { put(JSONObject().apply { put("text", finalReply) }) })
+                        })
+                        while (androidChatHistory.size > 16) androidChatHistory.removeAt(0)
+                    }
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("reply", finalReply)
+                        put("model", usedModel)
+                        put("transport", "android_direct_gemini")
+                        put("thinkingTrace", trace)
+                        put("usage", JSONObject().apply {
+                            put("totalTokens", totalTokens)
+                            put("latencyMs", System.currentTimeMillis() - startedMs)
+                        })
+                    }
+                }
+                if (modelContent != null) contents.put(modelContent)
+                val fnRespParts = JSONArray()
+                for (fc in fnCalls) {
+                    val fnName = fc.optString("name", "")
+                    val fnArgs = fc.optJSONObject("args") ?: JSONObject()
+                    trace.put(JSONObject().apply {
+                        put("kind", "tool_call")
+                        put("title", "Executando " + fnName + " no Android")
+                    })
+                    val toolOut = try {
+                        executeAndroidGeminiTool(ctx, fnName, fnArgs)
+                    } catch (e: Exception) {
+                        JSONObject().apply { put("ok", false); put("error", e.message ?: "Erro na ferramenta") }
+                    }
+                    fnRespParts.put(JSONObject().apply {
+                        put("functionResponse", JSONObject().apply {
+                            put("name", fnName)
+                            put("response", JSONObject().apply { put("result", toolOut) })
+                        })
+                    })
+                }
+                contents.put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", fnRespParts)
+                })
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("reply", "Acoes executadas no Android.")
+                put("model", usedModel)
+                put("transport", "android_direct_gemini")
+                put("thinkingTrace", trace)
+            }
+        }
+
         fun sendChatPromptSync(ctx: Context, prompt: String, modelPreference: String = "auto"): JSONObject {
             val cleanPrompt = prompt.trim()
             if (cleanPrompt.isBlank()) {
                 return JSONObject().apply { put("ok", false); put("error", "Mensagem vazia.") }
             }
 
-            // Direct /shell <cmd> shortcut right from Android chat!
+            // Direct /shell <cmd> shortcut right from Android chat (100% offline!)
             if (cleanPrompt.startsWith("/shell ", ignoreCase = true) || cleanPrompt.startsWith("!")) {
                 val cmd = if (cleanPrompt.startsWith("!")) cleanPrompt.substring(1).trim() else cleanPrompt.substring(7).trim()
                 val sh = executeLocalShell(ctx, cmd, null, 20)
@@ -4721,6 +5361,25 @@ class AegisForegroundService : Service() {
                     put("transport", "android_local_shell")
                     put("reply", "Saida do shell Android (" + sh.optString("cwd", "/sdcard") + ", codigo " + sh.optInt("exitCode", 0) + "):\\n\\n" + (outTxt.ifBlank { "(sem saida)" }))
                 }
+            }
+
+            val errors = mutableListOf<String>()
+
+            // Route 1 (PRIMARY STANDALONE): Direct Gemini API directly from Android (100% independent of PC & Cloud!)
+            var localGeminiKey = AegisConfig.getGeminiApiKey(ctx).trim()
+            if (localGeminiKey.isBlank()) {
+                // Opportunistic 1-time sync from any PC currently on Wi-Fi so Android works standalone forever after
+                val synced = try { pullGeminiKeyFromLanSync(ctx) } catch (_: Exception) { JSONObject() }
+                if (synced.optBoolean("ok")) {
+                    localGeminiKey = AegisConfig.getGeminiApiKey(ctx).trim()
+                }
+            }
+            if (localGeminiKey.isNotBlank()) {
+                val directRes = runDirectAndroidGeminiSync(ctx, localGeminiKey, cleanPrompt, modelPreference)
+                if (directRes.optBoolean("ok")) {
+                    return directRes
+                }
+                errors.add(directRes.optString("error", "Falha Gemini Direto"))
             }
 
             val battIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -4736,9 +5395,7 @@ class AegisForegroundService : Service() {
                 put("lanIps", JSONArray(getLocalIpv4Addresses()))
             }
 
-            val errors = mutableListOf<String>()
-
-            // Route 1: Connected Desktop PC over local Wi-Fi LAN Mesh (fastest & has full PC+Android control!)
+            // Route 2 (Optional): Connected Desktop PC over local Wi-Fi LAN Mesh if available
             val pcPeer = getMergedPeers().map { it.first }.firstOrNull {
                 it.lanIp.isNotBlank() && (it.platform.equals("linux", true) || it.platform.equals("windows", true) || it.platform.equals("desktop", true))
             }
@@ -4772,7 +5429,7 @@ class AegisForegroundService : Service() {
                 }
             }
 
-            // Route 2: Aegis Cloud Server (/api/devices/chat)
+            // Route 3 (Optional): Public Aegis Cloud Server (/api/devices/chat)
             val origin = AegisConfig.getServerOrigin(ctx)
             val devTok = AegisConfig.getDeviceToken(ctx)
             val gTok = AegisConfig.getGoogleAccessToken(ctx)
@@ -4791,10 +5448,13 @@ class AegisForegroundService : Service() {
                     if (gTok.isNotBlank()) rb.header("Authorization", "Bearer " + gTok)
                     chatHttpClient.newCall(rb.build()).execute().use { resp ->
                         val txt = resp.body?.string() ?: "{}"
-                        val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
-                        if (resp.isSuccessful && parsed.optBoolean("ok")) {
+                        val looksHtml = txt.trimStart().startsWith("<") || resp.code == 302 || resp.code == 404
+                        val parsed = if (looksHtml) JSONObject() else (try { JSONObject(txt) } catch (_: Exception) { JSONObject() })
+                        if (resp.isSuccessful && !looksHtml && parsed.optBoolean("ok")) {
                             parsed.put("transport", "cloud_ai")
                             return parsed
+                        } else if (looksHtml) {
+                            errors.add("Aegis Cloud privado/offline (HTTP " + resp.code + ")")
                         } else {
                             errors.add("Nuvem: " + parsed.optString("error", "HTTP " + resp.code))
                         }
@@ -4804,16 +5464,90 @@ class AegisForegroundService : Service() {
                 }
             }
 
-            // Route 3: Instant local Android response for common queries when both PC and Cloud are offline
+            // Route 4 (Standalone Instant Local & Direct Google Workspace Responder — works even without Gemini key or PC!)
             val low = cleanPrompt.lowercase()
+            if (gTok.isNotBlank() && (low.contains("drive") || low.contains("pasta no google") || low.contains("google drive"))) {
+                val drv = listGoogleDriveFilesSync(ctx, "root", null)
+                if (drv.optBoolean("ok")) {
+                    val arr = drv.optJSONArray("files") ?: JSONArray()
+                    val items = mutableListOf<String>()
+                    for (i in 0 until minOf(arr.length(), 20)) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val isDir = o.optString("mimeType") == "application/vnd.google-apps.folder"
+                        items.add((if (isDir) "[PASTA] " else "- ") + o.optString("name"))
+                    }
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("transport", "android_google_direct")
+                        put("reply", "Google Drive (" + AegisConfig.getGoogleEmail(ctx) + "):\\n" + (if (items.isEmpty()) "(nenhum item encontrado na raiz)" else items.joinToString("\\n")))
+                    }
+                }
+            }
+            if (gTok.isNotBlank() && (low.contains("gmail") || low.contains("email") || low.contains("e-mail"))) {
+                val gml = listGoogleGmailSync(ctx, null, 8)
+                if (gml.optBoolean("ok")) {
+                    val arr = gml.optJSONArray("messages") ?: JSONArray()
+                    val items = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        items.add("- " + o.optString("subject") + " (" + o.optString("from") + ")")
+                    }
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("transport", "android_google_direct")
+                        put("reply", "Ultimos e-mails no Gmail:\\n" + (if (items.isEmpty()) "(nenhum e-mail recente)" else items.joinToString("\\n")))
+                    }
+                }
+            }
+            if (gTok.isNotBlank() && (low.contains("agenda") || low.contains("calendar") || low.contains("compromisso") || low.contains("evento"))) {
+                val cal = listGoogleCalendarSync(ctx, 8)
+                if (cal.optBoolean("ok")) {
+                    val arr = cal.optJSONArray("events") ?: JSONArray()
+                    val items = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        items.add("- " + o.optString("summary") + " (" + o.optString("start") + ")")
+                    }
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("transport", "android_google_direct")
+                        put("reply", "Proximos eventos na Google Agenda:\\n" + (if (items.isEmpty()) "(nenhum evento proximo)" else items.joinToString("\\n")))
+                    }
+                }
+            }
+            if (low.startsWith("abrir ") || low.startsWith("abra ")) {
+                val targetApp = cleanPrompt.substringAfter(" ").trim()
+                val launched = openAppSmart(ctx, targetApp)
+                if (launched.optBoolean("ok")) {
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("transport", "android_local")
+                        put("reply", "Abrindo aplicativo: " + launched.optString("label", targetApp))
+                    }
+                }
+            }
+            if (low.contains("app") || low.contains("aplicativo")) {
+                val appsRes = listInstalledApps(ctx, null, false)
+                val arr = appsRes.optJSONArray("apps") ?: JSONArray()
+                val names = mutableListOf<String>()
+                for (i in 0 until minOf(arr.length(), 25)) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    names.add("- " + o.optString("label") + " (" + o.optString("package") + ")")
+                }
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("transport", "android_local")
+                    put("reply", "Aplicativos instalados (" + appsRes.optInt("totalCount", 0) + " no total):\\n" + names.joinToString("\\n"))
+                }
+            }
             if (low.contains("dispositivo") || low.contains("conectad") || low.contains("bateria") || low.contains("status")) {
                 val peers = getMergedPeers()
-                val peerSummary = if (peers.isEmpty()) "Nenhum PC ou outro dispositivo conectado no Wi-Fi ainda."
+                val peerSummary = if (peers.isEmpty()) "Nenhum PC ou outro dispositivo conectado no Wi-Fi agora."
                 else peers.joinToString("\\n") { "- " + it.first.name + " (" + it.first.platform + " · " + it.first.lanIp + ")" }
                 return JSONObject().apply {
                     put("ok", true)
                     put("transport", "android_local")
-                    put("reply", "Status local do " + Build.MANUFACTURER + " " + Build.MODEL + ":\\n- Bateria: " + (if (battPct >= 0) battPct.toString() + "%" else "N/D") + "\\n- Acesso a arquivos: " + (if (isStorageAccessGranted(ctx)) "Concedido" else "Pendente (ative em Terminal/Arquivos)") + "\\n- Dispositivos na malha:\\n" + peerSummary + "\\n\\nPara conversas completas com IA Gemini, mantenha o Aegis aberto no PC (mesmo Wi-Fi) ou conecte sua conta Google / Aegis Cloud.")
+                    put("reply", "Status autonomo do " + Build.MANUFACTURER + " " + Build.MODEL + ":\\n- Bateria: " + (if (battPct >= 0) battPct.toString() + "%" else "N/D") + "\\n- IA Autonoma (Gemini Key): " + (if (AegisConfig.hasGeminiApiKey(ctx)) "Ativa" else "Nao configurada") + "\\n- Google Workspace: " + (if (gTok.isNotBlank()) "Conectado (" + AegisConfig.getGoogleEmail(ctx) + ")" else "Nao conectado") + "\\n- Acesso a arquivos: " + (if (isStorageAccessGranted(ctx)) "Concedido" else "Pendente") + "\\n- Dispositivos na malha:\\n" + peerSummary)
                 }
             }
             if (low.contains("arquivo") || low.contains("pasta")) {
@@ -4833,7 +5567,8 @@ class AegisForegroundService : Service() {
 
             return JSONObject().apply {
                 put("ok", false)
-                put("error", "Nao foi possivel alcancar a IA do PC nem do Aegis Cloud (" + (if (errors.isEmpty()) "conecte o PC no mesmo Wi-Fi ou faca login Google/Cloud" else errors.joinToString(" | ")) + "). Dica: comandos locais funcionam offline com /shell <comando>.")
+                put("needsGeminiKey", !AegisConfig.hasGeminiApiKey(ctx))
+                put("error", "Para usar a IA Gemini de forma 100% independente do PC neste Android, salve sua GEMINI_API_KEY em Configuracoes -> Sistema (ou conecte uma vez ao PC no Wi-Fi para sincronizar automaticamente). " + (if (errors.isNotEmpty()) "[" + errors.joinToString(" | ") + "]" else ""))
             }
         }
 
@@ -5054,6 +5789,29 @@ class AegisForegroundService : Service() {
             return JSONObject().apply {
                 put("ok", false)
                 put("error", "Nenhum PC conectado ao Google foi encontrado no Wi-Fi. Conecte sua conta Google no PC primeiro.")
+            }
+        }
+
+        fun pullGeminiKeyFromLanSync(ctx: Context): JSONObject {
+            for ((peer, _) in getMergedPeers()) {
+                if (peer.lanIp.isBlank() || !isPrivateLanIp(peer.lanIp)) continue
+                val res = sendLanP2pSync(ctx, peer.id, peer.lanIp, peer.meshPort, "gemini_key_request", JSONObject())
+                if (res.optBoolean("ok")) {
+                    val out = res.optJSONObject("output") ?: JSONObject()
+                    val key = out.optString("geminiApiKey", "").trim()
+                    if (key.isNotBlank()) {
+                        AegisConfig.setGeminiApiKey(ctx, key)
+                        return JSONObject().apply {
+                            put("ok", true)
+                            put("hasApiKey", true)
+                            put("fromPeer", peer.name)
+                        }
+                    }
+                }
+            }
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "Nenhum PC com GEMINI_API_KEY foi encontrado no Wi-Fi.")
             }
         }
 

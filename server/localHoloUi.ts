@@ -1738,8 +1738,8 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
           + '</div>';
       }
       html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
-        + (!IS_ANDROID_BRIDGE ? '<button class="btn sm emerald" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar</button>' : '<button class="btn sm cyan" onclick="openRemoteHudExternal()">Abrir HUD Web</button>')
-        + '<button class="btn sm cyan" onclick="openModule(\\'settings\\'); closeAllPopovers();">' + (IS_ANDROID_BRIDGE ? 'Configurações' : 'Explorar Drive & Gmail') + '</button>'
+        + '<button class="btn sm emerald" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar</button>'
+        + '<button class="btn sm cyan" onclick="openModule(\\'settings\\'); closeAllPopovers();">Explorar Drive & Gmail</button>'
         + '<button class="btn sm danger" style="margin-left:auto;" onclick="disconnectGoogle()">Desconectar</button>'
         + '</div>';
     } else {
@@ -1752,9 +1752,9 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
     }
     html += '</div>';
 
-    if (!state.hasApiKey && !IS_ANDROID_BRIDGE) {
+    if (!state.hasApiKey) {
       html += '<div class="spatial-card" style="padding:12px;border-color:rgba(251,191,36,0.35);background:rgba(245,158,11,0.08);font-size:12px;color:var(--amber-soft);display:flex;align-items:center;justify-content:space-between;gap:10px;">'
-        + '<span>Defina sua GEMINI_API_KEY para ativar os subagentes locais.</span>'
+        + '<span>' + (IS_ANDROID_BRIDGE ? 'Configure sua GEMINI_API_KEY para usar a IA 100% independente do PC.' : 'Defina sua GEMINI_API_KEY para ativar os subagentes locais.') + '</span>'
         + '<button class="btn sm primary" onclick="openSettingsSystemTab()">Configurar</button>'
         + '</div>';
     }
@@ -1968,6 +1968,20 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
   window.syncGoogleNow = async function() {
     try {
       toast('Sincronizando Google Workspace...');
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.syncGoogleWorkspaceAsync) {
+        var snapRes = await callAndroidGoogleSyncAsync();
+        if (snapRes) {
+          state.googleSync = snapRes;
+          state.driveAuthExpired = Boolean(snapRes.googleAuthExpired);
+          if (snapRes.snapshot && Array.isArray(snapRes.snapshot.drive)) {
+            state.driveItems = snapRes.snapshot.drive;
+          }
+          renderGooglePillAndPopover();
+          if (state.activeModule === 'settings') renderModuleContent();
+          toast(snapRes.ok ? 'Google Workspace sincronizado no Android!' : (snapRes.lastError || 'Verifique sua sessão Google.'));
+        }
+        return;
+      }
       await api('/google/sync', { method: 'POST', body: {} });
       await refreshStatusAndGoogle();
       if (state.activeModule === 'settings') renderModuleContent();
@@ -2279,6 +2293,8 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
   var pendingAndroidChatReqs = {};
   var pendingAndroidShellReqs = {};
+  var pendingAndroidDriveReqs = {};
+  var pendingAndroidGoogleSyncReqs = {};
 
   window.__onAndroidChatResult = function(reqId, jsonStr) {
     var cb = pendingAndroidChatReqs[reqId];
@@ -2301,6 +2317,74 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       cb.reject(new Error('Saída inválida do shell Android.'));
     }
   };
+
+  window.__onAndroidDriveResult = function(reqId, jsonStr) {
+    var cb = pendingAndroidDriveReqs[reqId];
+    if (!cb) return;
+    delete pendingAndroidDriveReqs[reqId];
+    try {
+      cb.resolve(JSON.parse(jsonStr || '{}'));
+    } catch (e) {
+      cb.reject(new Error('Resposta inválida do Google Drive no Android.'));
+    }
+  };
+
+  window.__onAndroidGoogleSyncResult = function(reqId, jsonStr) {
+    var cb = pendingAndroidGoogleSyncReqs[reqId];
+    if (!cb) return;
+    delete pendingAndroidGoogleSyncReqs[reqId];
+    try {
+      cb.resolve(JSON.parse(jsonStr || '{}'));
+    } catch (e) {
+      cb.reject(new Error('Resposta inválida da sincronização Google.'));
+    }
+  };
+
+  function callAndroidDriveFolderAsync(folderId, query) {
+    return new Promise(function(resolve, reject) {
+      var reqId = 'adrv_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      var timer = setTimeout(function() {
+        if (pendingAndroidDriveReqs[reqId]) {
+          delete pendingAndroidDriveReqs[reqId];
+          reject(new Error('Tempo limite ao listar Google Drive no Android.'));
+        }
+      }, 25000);
+      pendingAndroidDriveReqs[reqId] = {
+        resolve: function(val) { clearTimeout(timer); resolve(val); },
+        reject: function(err) { clearTimeout(timer); reject(err); }
+      };
+      try {
+        window.AegisAndroid.listGoogleDriveFolderAsync(reqId, folderId || 'root', query || '');
+      } catch (e) {
+        clearTimeout(timer);
+        delete pendingAndroidDriveReqs[reqId];
+        reject(e);
+      }
+    });
+  }
+
+  function callAndroidGoogleSyncAsync() {
+    return new Promise(function(resolve, reject) {
+      var reqId = 'ags_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      var timer = setTimeout(function() {
+        if (pendingAndroidGoogleSyncReqs[reqId]) {
+          delete pendingAndroidGoogleSyncReqs[reqId];
+          reject(new Error('Tempo limite ao sincronizar Google Workspace no Android.'));
+        }
+      }, 30000);
+      pendingAndroidGoogleSyncReqs[reqId] = {
+        resolve: function(val) { clearTimeout(timer); resolve(val); },
+        reject: function(err) { clearTimeout(timer); reject(err); }
+      };
+      try {
+        window.AegisAndroid.syncGoogleWorkspaceAsync(reqId);
+      } catch (e) {
+        clearTimeout(timer);
+        delete pendingAndroidGoogleSyncReqs[reqId];
+        reject(e);
+      }
+    });
+  }
 
   function callAndroidChatAsync(promptText, modelPref) {
     return new Promise(function(resolve, reject) {
@@ -2373,7 +2457,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       try {
         setCoreVisualState('executing');
         state.activity.phase = 'invoking';
-        state.activity.summary = 'Consultando PC conectado no Wi-Fi / Aegis Cloud...';
+        state.activity.summary = state.hasApiKey ? 'Processando na IA Autônoma do Android (Gemini)...' : 'Consultando IA Autônoma / PC conectado...';
         renderThinkingPanel();
         var aRes = await callAndroidChatAsync(text, state.modelPreference);
         state.activity.active = false;
@@ -2381,6 +2465,10 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         setCoreVisualState('idle');
         if (!aRes || aRes.ok === false) {
           throw new Error((aRes && aRes.error) || 'Não foi possível obter resposta.');
+        }
+        if (aRes.transport === 'android_direct_gemini' && !state.hasApiKey) {
+          state.hasApiKey = true;
+          renderGooglePillAndPopover();
         }
         if (Array.isArray(aRes.thinkingTrace)) {
           state.activity.events = aRes.thinkingTrace.slice();
@@ -3546,7 +3634,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
           html += '<button class="gsi-material-button" onclick="connectGoogleOneClick()">' + ICONS.googleG + '<span>Reconectar com Google</span></button>';
         }
         html += (IS_ANDROID_BRIDGE
-          ? '<button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web (Chrome)</button>'
+          ? '<button class="btn emerald sm" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar Agora</button><button class="btn cyan sm" onclick="openRemoteHudExternal()">Abrir HUD Web</button>'
           : '<button class="btn emerald sm" onclick="syncGoogleNow()">' + ICONS.refresh + ' Sincronizar Agora</button><button class="btn cyan sm" onclick="pushGoogleToLanDevices()">Enviar p/ Android (Wi-Fi)</button>')
           + '<button class="btn danger sm" onclick="disconnectGoogle()">Desconectar</button>';
       } else {
@@ -3584,7 +3672,7 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       }
       html += '</div>';
 
-      if (connected && !IS_ANDROID_BRIDGE) {
+      if (connected) {
         if (authExpired || g.lastError || state.driveError) {
           html += '<div class="spatial-card" style="padding:13px;border-color:rgba(251,113,133,0.4);background:rgba(251,113,133,0.08);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">'
             + '<div style="font-size:12px;color:#fecdd3;line-height:1.45;"><strong>Atenção:</strong> ' + esc(state.driveError || g.lastError || 'Token Google expirado. Clique em Reconectar para listar suas pastas do Google Drive.') + '</div>'
@@ -3697,6 +3785,21 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
           + '<button class="btn ' + (state.biometricEnabled ? 'danger' : 'cyan') + '" onclick="toggleAndroidBiometric()">' + ICONS.fingerprint + (state.biometricEnabled ? ' Desativar Impressão Digital' : ' Ativar Impressão Digital') + '</button>'
           + '<button class="btn" onclick="logoutLocal()">' + ICONS.logout + ' Bloquear Aplicativo Agora</button>'
           + '</div></div>';
+
+        html += '<div class="spatial-card" style="padding:16px;display:flex;flex-direction:column;gap:11px;">'
+          + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">'
+          + '<div><div style="font-size:14px;font-weight:700;color:#fff;">IA Autônoma do Android (100% Independente do PC)</div>'
+          + '<div style="font-size:11.5px;color:var(--muted);">Com a GEMINI_API_KEY salva no celular, o Aegis responde, executa shell, lê arquivos, abre apps e acessa Google Drive/Gmail/Agenda mesmo com o PC desligado.</div></div>'
+          + '<span class="tag ' + (state.hasApiKey ? 'emerald' : 'rose') + '">' + (state.hasApiKey ? 'IA Autônoma Ativa' : 'Sem API Key') + '</span>'
+          + '</div>'
+          + '<div><label style="font-size:11px;color:var(--muted);">GEMINI_API_KEY (salva com segurança apenas neste Android)</label>'
+          + '<input id="and-api-key" class="inp mono" type="password" placeholder="AIzaSy... (deixe em branco para manter a atual)" /></div>'
+          + '<div><label style="font-size:11px;color:var(--muted);">URL Aegis Cloud (opcional — apenas se você hospedar servidor público)</label>'
+          + '<input id="and-cloud-origin" class="inp" value="' + esc(state.cloudOrigin) + '" /></div>'
+          + '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
+          + '<button class="btn primary" onclick="saveAndroidSystemSettings()">Salvar no Android</button>'
+          + '<button class="btn emerald" onclick="pullAndroidGeminiKeyFromPc()">Sincronizar Chave do PC (Wi-Fi)</button>'
+          + '</div></div>';
       } else {
         // System: API Key + Cloud Origin + Cloud Relay
         html += '<div class="grid-2">'
@@ -3723,6 +3826,46 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
 
     body.innerHTML = html;
   }
+
+  window.saveAndroidSystemSettings = async function() {
+    if (!IS_ANDROID_BRIDGE || !window.AegisAndroid) return;
+    try {
+      var kEl = document.getElementById('and-api-key');
+      var oEl = document.getElementById('and-cloud-origin');
+      var key = kEl ? kEl.value.trim() : '';
+      var orig = oEl ? oEl.value.trim() : '';
+      if (key && window.AegisAndroid.saveGeminiApiKey) {
+        var r1 = JSON.parse(window.AegisAndroid.saveGeminiApiKey(key) || '{}');
+        if (r1.ok) {
+          state.hasApiKey = Boolean(r1.hasApiKey);
+          if (kEl) kEl.value = '';
+        }
+      }
+      if (orig && window.AegisAndroid.saveServerOrigin) {
+        var r2 = JSON.parse(window.AegisAndroid.saveServerOrigin(orig) || '{}');
+        if (r2.ok && r2.serverOrigin) state.cloudOrigin = r2.serverOrigin;
+      }
+      await refreshStatusAndGoogle();
+      renderModuleContent();
+      toast(state.hasApiKey ? 'IA Autônoma ativada no Android! Já funciona independente do PC.' : 'Configurações do Android salvas!');
+    } catch (e) { toast(e.message); }
+  };
+
+  window.pullAndroidGeminiKeyFromPc = async function() {
+    if (!IS_ANDROID_BRIDGE || !window.AegisAndroid || !window.AegisAndroid.pullGeminiKeyFromLan) return;
+    try {
+      toast('Buscando GEMINI_API_KEY do PC no Wi-Fi...');
+      var res = JSON.parse(window.AegisAndroid.pullGeminiKeyFromLan() || '{}');
+      if (res && res.ok) {
+        state.hasApiKey = true;
+        await refreshStatusAndGoogle();
+        renderModuleContent();
+        toast('Chave Gemini sincronizada de ' + (res.fromPeer || 'PC') + '! Android agora funciona sozinho.');
+      } else {
+        toast((res && res.error) || 'Nenhum PC com chave Gemini encontrado no Wi-Fi.');
+      }
+    } catch (e) { toast(e.message); }
+  };
 
   window.toggleAndroidBiometric = function() {
     if (!IS_ANDROID_BRIDGE || !window.AegisAndroid || !window.AegisAndroid.setBiometricEnabled) return;
@@ -3800,9 +3943,14 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
       if (state.activeModule === 'settings' && state.settingsTab === 'google' && !isUserEditingIn('module-body')) {
         renderModuleContent();
       }
-      var qs = 'folderId=' + encodeURIComponent(state.driveFolderId);
-      if (state.driveSearch) qs += '&q=' + encodeURIComponent(state.driveSearch);
-      var data = await api('/google/drive/folder?' + qs);
+      var data;
+      if (IS_ANDROID_BRIDGE && window.AegisAndroid && window.AegisAndroid.listGoogleDriveFolderAsync) {
+        data = await callAndroidDriveFolderAsync(state.driveFolderId, state.driveSearch);
+      } else {
+        var qs = 'folderId=' + encodeURIComponent(state.driveFolderId);
+        if (state.driveSearch) qs += '&q=' + encodeURIComponent(state.driveSearch);
+        data = await api('/google/drive/folder?' + qs);
+      }
       state.driveLoading = false;
       if (data && data.googleAuthExpired) {
         state.driveAuthExpired = true;
@@ -4037,12 +4185,34 @@ export function getLocalHoloUiHtml(options?: LocalHoloUiOptions): string {
         if (window.AegisAndroid.getStatusJson) {
           state.status = JSON.parse(window.AegisAndroid.getStatusJson() || '{}');
           if (state.status && state.status.serverOrigin) state.cloudOrigin = state.status.serverOrigin;
+          if (typeof state.status.hasApiKey === 'boolean') state.hasApiKey = state.status.hasApiKey;
+          else if (typeof state.status.hasGeminiApiKey === 'boolean') state.hasApiKey = state.status.hasGeminiApiKey;
           if (typeof state.status.biometricAvailable === 'boolean') state.biometricAvailable = state.status.biometricAvailable;
           if (typeof state.status.biometricEnabled === 'boolean') state.biometricEnabled = state.status.biometricEnabled;
         }
         if (window.AegisAndroid.getGoogleStatusJson) {
           var gAnd = JSON.parse(window.AegisAndroid.getGoogleStatusJson() || '{}');
-          state.googleSync = { connected: Boolean(gAnd.connected), email: gAnd.email || '', counts: { drive: 0, gmail: 0, calendar: 0, tasks: 0 } };
+          var prevSnap = (state.googleSync && state.googleSync.snapshot) ? state.googleSync.snapshot : null;
+          var prevCounts = (state.googleSync && state.googleSync.counts) ? state.googleSync.counts : { drive: 0, gmail: 0, calendar: 0, tasks: 0 };
+          state.googleSync = {
+            connected: Boolean(gAnd.connected),
+            email: gAnd.email || '',
+            counts: prevCounts,
+            snapshot: prevSnap || { drive: [], gmail: [], calendar: [], tasks: [] }
+          };
+          if (gAnd.connected && !prevSnap && window.AegisAndroid.syncGoogleWorkspaceAsync) {
+            callAndroidGoogleSyncAsync().then(function(snapRes) {
+              if (snapRes && snapRes.connected) {
+                state.googleSync = snapRes;
+                state.driveAuthExpired = Boolean(snapRes.googleAuthExpired);
+                if (snapRes.snapshot && Array.isArray(snapRes.snapshot.drive) && !state.driveItems.length) {
+                  state.driveItems = snapRes.snapshot.drive;
+                }
+                renderGooglePillAndPopover();
+                if (state.activeModule === 'settings' && !isUserEditingIn('module-body')) renderModuleContent();
+              }
+            }).catch(function() {});
+          }
         }
         renderGooglePillAndPopover();
       } catch (e) {}

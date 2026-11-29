@@ -3212,6 +3212,19 @@ async function handleLocalMeshCommand(commandType, payload = {}, fromName = 'pee
       },
     };
   }
+  if (commandType === 'gemini_key_request') {
+    const key = String(process.env.GEMINI_API_KEY || '').trim();
+    if (!key) {
+      return { ok: false, error: 'GEMINI_API_KEY ainda não configurada neste PC.' };
+    }
+    return {
+      ok: true,
+      output: {
+        hasKey: true,
+        geminiApiKey: key,
+      },
+    };
+  }
   if (commandType === 'google_auth_sync') {
     const tok = String(payload.accessToken || '').trim();
     const email = String(payload.email || '').trim();
