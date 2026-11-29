@@ -4739,44 +4739,33 @@ class AegisForegroundService : Service() {
             val errors = mutableListOf<String>()
 
             // Route 1: Connected Desktop PC over local Wi-Fi LAN Mesh (fastest & has full PC+Android control!)
-            val pcPeer = lanPeers.values.firstOrNull {
+            val pcPeer = getMergedPeers().map { it.first }.firstOrNull {
                 it.lanIp.isNotBlank() && (it.platform.equals("linux", true) || it.platform.equals("windows", true) || it.platform.equals("desktop", true))
             }
             if (pcPeer != null) {
                 try {
-                    val key = ensureLanPeerHandshake(ctx, pcPeer.id, pcPeer.lanIp, pcPeer.meshPort, forceRenew = false)
-                    if (key.isNotBlank()) {
-                        val payload = JSONObject().apply {
-                            put("prompt", cleanPrompt)
-                            put("modelPreference", modelPreference)
-                            put("callerDevice", callerObj)
-                        }
-                        val bodyStr = JSONObject().apply {
-                            put("fromDeviceId", if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx))
-                            put("fromName", Build.MANUFACTURER + " " + Build.MODEL + " (Android)")
-                            put("commandType", "chat_prompt")
-                            put("payload", payload)
-                            put("ts", System.currentTimeMillis())
-                        }.toString()
-                        val sig = hmacSha256Hex(key, bodyStr)
-                        val req = Request.Builder()
-                            .url("http://" + pcPeer.lanIp + ":" + pcPeer.meshPort + "/mesh/command")
-                            .header("X-Aegis-Mesh-Sig", sig)
-                            .header("X-Aegis-Peer-Id", if (cloudSelfId.isNotBlank()) cloudSelfId else AegisConfig.getDeviceId(ctx))
-                            .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                            .build()
-                        chatHttpClient.newCall(req).execute().use { resp ->
-                            val txt = resp.body?.string() ?: "{}"
-                            val parsed = try { JSONObject(txt) } catch (_: Exception) { JSONObject() }
-                            if (resp.isSuccessful && parsed.optBoolean("ok")) {
-                                val outObj = parsed.optJSONObject("output") ?: parsed
-                                outObj.put("ok", true)
-                                outObj.put("transport", "lan_pc:" + pcPeer.name)
-                                return outObj
-                            } else {
-                                errors.add("PC Wi-Fi (" + pcPeer.name + "): " + parsed.optString("error", "HTTP " + resp.code))
-                            }
-                        }
+                    val payload = JSONObject().apply {
+                        put("prompt", cleanPrompt)
+                        put("modelPreference", modelPreference)
+                        put("callerDevice", callerObj)
+                    }
+                    val parsed = sendLanP2pSync(
+                        ctx,
+                        pcPeer.id,
+                        pcPeer.lanIp,
+                        pcPeer.meshPort,
+                        "chat_prompt",
+                        payload,
+                        allowRetry = true,
+                        useLongTimeout = true
+                    )
+                    if (parsed.optBoolean("ok")) {
+                        val outObj = parsed.optJSONObject("output") ?: parsed
+                        outObj.put("ok", true)
+                        outObj.put("transport", "lan_pc:" + pcPeer.name)
+                        return outObj
+                    } else {
+                        errors.add("PC Wi-Fi (" + pcPeer.name + "): " + parsed.optString("error", "sem resposta"))
                     }
                 } catch (e: Exception) {
                     errors.add("PC Wi-Fi: " + (e.message ?: "falha"))
@@ -4914,7 +4903,8 @@ class AegisForegroundService : Service() {
             meshPort: Int,
             commandType: String,
             payload: JSONObject,
-            allowRetry: Boolean = true
+            allowRetry: Boolean = true,
+            useLongTimeout: Boolean = false
         ): JSONObject {
             var secret = AegisConfig.getEffectiveMeshSecret(ctx, peerId).first
             if (secret.isBlank() && AegisConfig.isAutoPairLanEnabled(ctx) && isPrivateLanIp(lanIp)) {
@@ -4935,6 +4925,7 @@ class AegisForegroundService : Service() {
             }.toString()
             val ts = System.currentTimeMillis().toString()
             val sig = computeHmacSha256(secret, ts, bodyStr)
+            val client = if (useLongTimeout) chatHttpClient else httpClient
             return try {
                 val req = Request.Builder()
                     .url("http://" + lanIp + ":" + meshPort + "/mesh/exec")
@@ -4943,11 +4934,11 @@ class AegisForegroundService : Service() {
                     .header("X-Aegis-Mesh-Ts", ts)
                     .header("X-Aegis-Mesh-Sig", sig)
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (resp.code == 401 && allowRetry && AegisConfig.isAutoPairLanEnabled(ctx) && isPrivateLanIp(lanIp)) {
                         val renewed = ensureLanPeerHandshake(ctx, peerId, lanIp, meshPort, forceRenew = true)
                         if (renewed.isNotBlank()) {
-                            return sendLanP2pSync(ctx, peerId, lanIp, meshPort, commandType, payload, allowRetry = false)
+                            return sendLanP2pSync(ctx, peerId, lanIp, meshPort, commandType, payload, allowRetry = false, useLongTimeout = useLongTimeout)
                         }
                     }
                     val txt = resp.body?.string() ?: "{}"
